@@ -33,7 +33,8 @@ export default function StatsModal({
 }) {
   const [goalInput, setGoalInput] = useState(annualGoal != null ? String(annualGoal) : "");
   const [editingGoal, setEditingGoal] = useState(annualGoal == null);
-  const [tab, setTab] = useState<"stats" | "achievements">("stats");
+  const [tab, setTab] = useState<"stats" | "achievements" | "review">("stats");
+  const [monthOffset, setMonthOffset] = useState(0);
 
   const badges = useMemo(() => computeBadges(books, readingLogs), [books, readingLogs]);
   const calendarDays = useMemo(() => buildCalendarData(readingLogs), [readingLogs]);
@@ -145,6 +146,60 @@ export default function StatsModal({
   const hours = Math.floor(stats.totalMinutes / 60);
   const mins = stats.totalMinutes % 60;
 
+  // ふりかえりタブ用：表示中の月（monthOffset か月前）の集計
+  const monthly = useMemo(() => {
+    const base = new Date();
+    base.setDate(1);
+    base.setMonth(base.getMonth() + monthOffset);
+    const y = base.getFullYear();
+    const m = base.getMonth();
+
+    const inMonth = (l: ReadingLog, yy: number, mm: number) => {
+      const d = new Date(l.read_at);
+      return d.getFullYear() === yy && d.getMonth() === mm;
+    };
+    const logs = readingLogs.filter((l) => inMonth(l, y, m));
+    const prev = new Date(y, m - 1, 1);
+    const prevLogs = readingLogs.filter((l) =>
+      inMonth(l, prev.getFullYear(), prev.getMonth())
+    );
+
+    const byDay = new Map<number, number>();
+    logs.forEach((l) => {
+      const day = new Date(l.read_at).getDate();
+      byDay.set(day, (byDay.get(day) ?? 0) + 1);
+    });
+
+    const bookCount = new Set(logs.map((l) => l.book_id)).size;
+    const minutes = logs.reduce((s, l) => s + (l.minutes ?? 0), 0);
+
+    const memberCounts = familyMembers
+      .map((member) => ({
+        member,
+        count: logs.filter((l) => (l.readers ?? []).includes(member.name))
+          .length,
+      }))
+      .sort((a, b) => b.count - a.count);
+
+    return {
+      y,
+      m,
+      count: logs.length,
+      prevCount: prevLogs.length,
+      byDay,
+      bookCount,
+      minutes,
+      memberCounts,
+      daysInMonth: new Date(y, m + 1, 0).getDate(),
+      firstDow: new Date(y, m, 1).getDay(),
+      isCurrentMonth: monthOffset === 0,
+      today: new Date().getDate(),
+    };
+  }, [readingLogs, familyMembers, monthOffset]);
+
+  const monthHours = Math.floor(monthly.minutes / 60);
+  const monthMins = monthly.minutes % 60;
+
   return (
     <div className="stats-backdrop" onClick={onClose}>
       <style>{`
@@ -188,6 +243,15 @@ export default function StatsModal({
         .stats-tabbar { display: flex; gap: 6px; margin-bottom: 18px; background: #EAF4FB; padding: 4px; border-radius: 14px; }
         .stats-tab { flex: 1; border: none; background: transparent; padding: 9px 8px; border-radius: 10px; font-family: inherit; font-weight: 700; font-size: 13px; color: #7A88A3; cursor: pointer; }
         .stats-tab.active { background: #fff; color: #33415C; box-shadow: 0 2px 0 rgba(51,65,92,0.08); }
+        .stats-month-nav { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+        .stats-month-title { font-family: 'Zen Maru Gothic', sans-serif; font-weight: 900; font-size: 16px; color: #33415C; }
+        .stats-month-btn { background: #fff; border: none; border-radius: 999px; width: 32px; height: 32px; font-size: 14px; color: #33415C; cursor: pointer; box-shadow: 0 2px 0 rgba(51,65,92,0.08); }
+        .stats-month-btn:disabled { opacity: 0.3; cursor: default; }
+        .stats-month-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+        .stats-month-dow { text-align: center; font-size: 10px; font-weight: 700; color: #B0BBCC; padding: 2px 0; }
+        .stats-month-cell { aspect-ratio: 1; border-radius: 8px; display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 11px; color: #33415C; position: relative; }
+        .stats-month-cell.today { outline: 2px solid #FF8FA0; outline-offset: -2px; font-weight: 900; }
+        .stats-month-count { font-size: 9px; font-weight: 900; color: #3F9457; line-height: 1; }
       `}</style>
       <div className="stats-modal" onClick={(e) => e.stopPropagation()}>
         <button className="stats-close" onClick={onClose}>
@@ -203,6 +267,9 @@ export default function StatsModal({
           </button>
           <button type="button" className={`stats-tab ${tab === "achievements" ? "active" : ""}`} onClick={() => setTab("achievements")}>
             🏆 実績・目標
+          </button>
+          <button type="button" className={`stats-tab ${tab === "review" ? "active" : ""}`} onClick={() => setTab("review")}>
+            📅 ふりかえり
           </button>
         </div>
 
@@ -290,6 +357,81 @@ export default function StatsModal({
                       {i === 0 && count > 0 ? "🥇 " : i === 1 && count > 0 ? "🥈 " : i === 2 && count > 0 ? "🥉 " : ""}
                       {member.emoji} {member.name}
                     </span>
+                    <span className="stats-rank-score">{count}回よんだ</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === "review" && (
+          <>
+            <div className="stats-month-nav">
+              <button type="button" className="stats-month-btn" onClick={() => setMonthOffset((o) => o - 1)} aria-label="前の月">◀</button>
+              <div className="stats-month-title">{monthly.y}年{monthly.m + 1}月</div>
+              <button type="button" className="stats-month-btn" disabled={monthly.isCurrentMonth} onClick={() => setMonthOffset((o) => Math.min(0, o + 1))} aria-label="次の月">▶</button>
+            </div>
+
+            <div className="stats-grid">
+              <div className="stats-card">
+                <div className="stats-label">読んだ回数</div>
+                <div className="stats-value">{monthly.count} 回</div>
+                <div style={{ fontSize: 11, color: "#7A88A3", marginTop: 2 }}>
+                  先月は {monthly.prevCount} 回
+                  {monthly.count - monthly.prevCount > 0
+                    ? `（+${monthly.count - monthly.prevCount}）`
+                    : monthly.count - monthly.prevCount < 0
+                      ? `（${monthly.count - monthly.prevCount}）`
+                      : "（同じ）"}
+                </div>
+              </div>
+              <div className="stats-card">
+                <div className="stats-label">読んだ本の種類</div>
+                <div className="stats-value">{monthly.bookCount} さつ</div>
+              </div>
+              <div className="stats-card" style={{ gridColumn: "span 2" }}>
+                <div className="stats-label">合計読書時間（記録した回のみ）</div>
+                <div className="stats-value">
+                  {monthHours > 0 ? `${monthHours}時間` : ""}{monthMins}分
+                </div>
+              </div>
+            </div>
+
+            <div className="stats-month-grid">
+              {["日", "月", "火", "水", "木", "金", "土"].map((d) => (
+                <div key={d} className="stats-month-dow">{d}</div>
+              ))}
+              {Array.from({ length: monthly.firstDow }).map((_, i) => (
+                <div key={`blank-${i}`} />
+              ))}
+              {Array.from({ length: monthly.daysInMonth }).map((_, i) => {
+                const day = i + 1;
+                const count = monthly.byDay.get(day) ?? 0;
+                return (
+                  <div
+                    key={day}
+                    className={`stats-month-cell ${monthly.isCurrentMonth && day === monthly.today ? "today" : ""}`}
+                    style={{ background: calendarColor(count) }}
+                    title={`${monthly.m + 1}/${day}：${count}回`}
+                  >
+                    <span>{day}</span>
+                    {count > 0 && <span className="stats-month-count">{count}回</span>}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="stats-section-title">メンバー別（この月）</div>
+            {familyMembers.length === 0 ? (
+              <div className="stats-family-note">
+                「👪 家族」ボタンから家族メンバーを登録すると、月ごとの読んだ回数がここに表示されます。
+              </div>
+            ) : (
+              <div className="stats-rank-list">
+                {monthly.memberCounts.map(({ member, count }) => (
+                  <div className="stats-rank-item" key={member.id}>
+                    <span className="stats-rank-name">{member.emoji} {member.name}</span>
                     <span className="stats-rank-score">{count}回よんだ</span>
                   </div>
                 ))}

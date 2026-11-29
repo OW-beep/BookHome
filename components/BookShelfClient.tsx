@@ -56,6 +56,27 @@ function chunk<T>(arr: T[], size: number): T[][] {
   return out;
 }
 
+// 返却日までの日数（今日=0、過ぎていれば負の数）
+function daysUntil(dateStr: string): number {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const due = new Date(`${dateStr}T00:00:00`);
+  return Math.round((due.getTime() - today.getTime()) / 86400000);
+}
+
+function dueLabel(book: Book): string | null {
+  if (!book.borrowed || !book.due_date) return null;
+  const d = daysUntil(book.due_date);
+  if (d < 0) return `返却日を${-d}日すぎています`;
+  if (d === 0) return "今日が返却日です";
+  return `あと${d}日`;
+}
+
+function formatDueDate(dateStr: string): string {
+  const [, m, d] = dateStr.split("-");
+  return `${Number(m)}/${Number(d)}`;
+}
+
 export default function BookShelfClient({
   initialBooks,
   initialReadingLogs,
@@ -69,7 +90,14 @@ export default function BookShelfClient({
   initialFamilyMembers: FamilyMember[];
   userEmail: string;
 }) {
-  const [books, setBooks] = useState<Book[]>(initialBooks);
+  const [books, setBooks] = useState<Book[]>(
+    initialBooks.map((b) => ({
+      ...b,
+      status: b.status ?? "owned",
+      borrowed: b.borrowed ?? false,
+      due_date: b.due_date ?? null,
+    }))
+  );
   const [readingLogs, setReadingLogs] =
     useState<ReadingLog[]>(initialReadingLogs);
   const [settings, setSettings] = useState<UserSettings>(initialSettings);
@@ -131,15 +159,27 @@ export default function BookShelfClient({
   const [publisherInput, setPublisherInput] = useState("");
   const [listPriceInput, setListPriceInput] = useState("");
   const [purchasePriceInput, setPurchasePriceInput] = useState("");
+  const [statusInput, setStatusInput] = useState<"owned" | "want">("owned");
+  const [borrowedInput, setBorrowedInput] = useState(false);
+  const [dueDateInput, setDueDateInput] = useState("");
+  const [quickDueDate, setQuickDueDate] = useState("");
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [shelfTab, setShelfTab] = useState<"shelf" | "want">("shelf");
   const [genreFilter, setGenreFilter] = useState("すべて");
   const [query, setQuery] = useState("");
   const [newComment, setNewComment] = useState("");
 
   const selectedBook = books.find((b) => b.id === selectedId) || null;
 
-  const totalBooks = books.length;
+  const ownedBooks = books.filter((b) => (b.status ?? "owned") === "owned");
+  const wantBooks = books.filter((b) => b.status === "want");
+  const borrowedBooks = ownedBooks
+    .filter((b) => b.borrowed)
+    .sort((a, b) =>
+      (a.due_date ?? "9999-99-99").localeCompare(b.due_date ?? "9999-99-99")
+    );
+  const totalBooks = ownedBooks.length;
   const totalReads = books.reduce((s, b) => s + b.read_count, 0);
   const totalFavorites = books.filter((b) => b.favorite).length;
   const levelInfo = getLevelInfo(totalReads);
@@ -153,13 +193,17 @@ export default function BookShelfClient({
 
   const filtered = useMemo(() => {
     return books.filter((b) => {
+      const matchTab =
+        shelfTab === "shelf"
+          ? (b.status ?? "owned") === "owned"
+          : b.status === "want";
       const matchGenre = genreFilter === "すべて" || b.genre === genreFilter;
       const matchQuery = (b.title + (b.author ?? ""))
         .toLowerCase()
         .includes(query.toLowerCase());
-      return matchGenre && matchQuery;
+      return matchTab && matchGenre && matchQuery;
     });
-  }, [books, genreFilter, query]);
+  }, [books, shelfTab, genreFilter, query]);
 
   const rows = chunk(filtered, 6);
 
@@ -174,6 +218,9 @@ export default function BookShelfClient({
     setPublisherInput("");
     setListPriceInput("");
     setPurchasePriceInput("");
+    setStatusInput("owned");
+    setBorrowedInput(false);
+    setDueDateInput("");
     setScannedBadge(false);
     setScannedIsbn(null);
     setScannedCoverUrl(null);
@@ -208,6 +255,9 @@ export default function BookShelfClient({
     setPublisherInput(book.publisher ?? "");
     setListPriceInput(book.list_price != null ? String(book.list_price) : "");
     setPurchasePriceInput(book.purchase_price != null ? String(book.purchase_price) : "");
+    setStatusInput(book.status ?? "owned");
+    setBorrowedInput(book.borrowed ?? false);
+    setDueDateInput(book.due_date ?? "");
     setScannedIsbn(book.isbn ?? null);
     setScannedCoverUrl(book.cover_image_url ?? null);
     setShowAddModal(true);
@@ -336,6 +386,12 @@ export default function BookShelfClient({
       purchase_price: purchasePriceInput ? Number(purchasePriceInput) : null,
       isbn: scannedIsbn,
       cover_image_url: scannedCoverUrl,
+      status: statusInput,
+      borrowed: statusInput === "owned" ? borrowedInput : false,
+      due_date:
+        statusInput === "owned" && borrowedInput && dueDateInput
+          ? dueDateInput
+          : null,
     };
 
     if (editingBookId) {
@@ -352,6 +408,9 @@ export default function BookShelfClient({
         purchase_price: payload.purchase_price ?? null,
         isbn: payload.isbn ?? null,
         cover_image_url: payload.cover_image_url ?? null,
+        status: payload.status ?? "owned",
+        borrowed: payload.borrowed ?? false,
+        due_date: payload.due_date ?? null,
       });
       runAction(
         async () => {
@@ -367,6 +426,8 @@ export default function BookShelfClient({
       runAction(async () => {
         await addBook(payload);
       });
+      // 登録した本が表示されるタブへ切り替える
+      setShelfTab(payload.status === "want" ? "want" : "shelf");
       trackEvent("book_added", {
         first_book: isFirstBook,
         via_scan: !!scannedIsbn,
@@ -466,6 +527,47 @@ export default function BookShelfClient({
       },
       () => optimisticPatch(book.id, { favorite: !favorite })
     );
+  }
+
+  function handleReturnBook(book: Book) {
+    optimisticPatch(book.id, { borrowed: false, due_date: null });
+    runAction(
+      async () => {
+        await updateBook(book.id, { borrowed: false, due_date: null });
+      },
+      () =>
+        optimisticPatch(book.id, {
+          borrowed: book.borrowed ?? false,
+          due_date: book.due_date ?? null,
+        })
+    );
+  }
+
+  function handleSetBorrowed(book: Book) {
+    const due = quickDueDate || null;
+    optimisticPatch(book.id, { borrowed: true, due_date: due });
+    runAction(
+      async () => {
+        await updateBook(book.id, { borrowed: true, due_date: due });
+      },
+      () =>
+        optimisticPatch(book.id, {
+          borrowed: book.borrowed ?? false,
+          due_date: book.due_date ?? null,
+        })
+    );
+    setQuickDueDate("");
+  }
+
+  function handleMoveToShelf(book: Book) {
+    optimisticPatch(book.id, { status: "owned" });
+    runAction(
+      async () => {
+        await updateBook(book.id, { status: "owned" });
+      },
+      () => optimisticPatch(book.id, { status: book.status ?? "want" })
+    );
+    setShelfTab("shelf");
   }
 
   function handleAddComment(bookId: string) {
@@ -648,6 +750,7 @@ export default function BookShelfClient({
           <div className="bh-stat-chip"><span className="bh-stat-num">{totalBooks}</span>さつ蔵書</div>
           <div className="bh-stat-chip"><span className="bh-stat-num">{totalReads}</span>回よんだ</div>
           <div className="bh-stat-chip"><span className="bh-stat-num">{totalFavorites}</span>おきにいり</div>
+          <div className="bh-stat-chip"><span className="bh-stat-num">{wantBooks.length}</span>読みたい</div>
         </div>
       </div>
 
@@ -658,6 +761,40 @@ export default function BookShelfClient({
           </div>
         </div>
       )}
+
+      {borrowedBooks.length > 0 && (
+        <div className="bh-nudge" style={{ marginTop: 8 }}>
+          <div className="bh-nudge-inner" style={{ background: "#EAF4FB", color: "#33415C", textAlign: "left" }}>
+            <div style={{ fontWeight: 700, marginBottom: 4 }}>
+              📚 図書館で借りている本（{borrowedBooks.length}冊）
+            </div>
+            {borrowedBooks.map((b) => {
+              const label = dueLabel(b);
+              const overdue = b.due_date ? daysUntil(b.due_date) < 0 : false;
+              return (
+                <div key={b.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "2px 0" }}>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>『{b.title}』</span>
+                  <span style={{ flexShrink: 0, fontWeight: 700, color: overdue ? "#D9534F" : "#33415C" }}>
+                    {b.due_date ? `返却日 ${formatDueDate(b.due_date)}` : "返却日 未設定"}
+                    {label ? `（${label}）` : ""}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div style={{ maxWidth: 900, margin: "20px auto 0", padding: "0 20px" }}>
+        <div className="bh-tabbar" style={{ maxWidth: 380, marginBottom: 0 }}>
+          <button type="button" className={`bh-tab ${shelfTab === "shelf" ? "active" : ""}`} onClick={() => setShelfTab("shelf")}>
+            📚 本棚（{totalBooks}）
+          </button>
+          <button type="button" className={`bh-tab ${shelfTab === "want" ? "active" : ""}`} onClick={() => setShelfTab("want")}>
+            💭 読みたい本（{wantBooks.length}）
+          </button>
+        </div>
+      </div>
 
       <div className="bh-controls">
         <div className="bh-search">
@@ -676,9 +813,15 @@ export default function BookShelfClient({
       <div className="bh-shelf-area">
         {filtered.length === 0 ? (
           <div className="bh-empty">
-            <div style={{ fontSize: 44 }}>🦉📚</div>
-            <div className="bh-empty-title">まだ本がありません</div>
-            <div>さいしょの1さつを追加してみよう！</div>
+            <div style={{ fontSize: 44 }}>{shelfTab === "shelf" ? "🦉📚" : "💭📚"}</div>
+            <div className="bh-empty-title">
+              {shelfTab === "shelf" ? "まだ本がありません" : "読みたい本はまだありません"}
+            </div>
+            <div>
+              {shelfTab === "shelf"
+                ? "さいしょの1さつを追加してみよう！"
+                : "「ほんをふやす」から、気になる本を読みたい本に登録できます"}
+            </div>
           </div>
         ) : (
           rows.map((row, ri) => (
@@ -693,6 +836,12 @@ export default function BookShelfClient({
                     title={b.title}
                   >
                     {b.favorite && <span className="bh-spine-fav">❤️</span>}
+                    {b.status === "want" && (
+                      <span className="bh-spine-fav" style={{ top: "auto", bottom: 4 }}>💭</span>
+                    )}
+                    {b.borrowed && (
+                      <span className="bh-spine-fav" style={{ top: "auto", bottom: 4, right: "auto", left: 4 }}>📚</span>
+                    )}
                     <span className="bh-spine-text">{b.title}</span>
                   </button>
                 ))}
@@ -870,6 +1019,48 @@ export default function BookShelfClient({
                 </div>
               </div>
               <div className="bh-field">
+                <label>登録先</label>
+                <div className="bh-read-type-row" style={{ justifyContent: "flex-start", margin: 0 }}>
+                  <button
+                    type="button"
+                    className={`bh-type-btn ${statusInput === "owned" ? "active" : ""}`}
+                    onClick={() => setStatusInput("owned")}
+                  >
+                    📚 本棚（持っている）
+                  </button>
+                  <button
+                    type="button"
+                    className={`bh-type-btn ${statusInput === "want" ? "active" : ""}`}
+                    onClick={() => setStatusInput("want")}
+                  >
+                    💭 読みたい本
+                  </button>
+                </div>
+              </div>
+              {statusInput === "owned" && (
+                <div className="bh-field">
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={borrowedInput}
+                      onChange={(e) => setBorrowedInput(e.target.checked)}
+                      style={{ width: "auto" }}
+                    />
+                    図書館で借りている本
+                  </label>
+                  {borrowedInput && (
+                    <div style={{ marginTop: 6 }}>
+                      <label>返却日</label>
+                      <input
+                        type="date"
+                        value={dueDateInput}
+                        onChange={(e) => setDueDateInput(e.target.value)}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="bh-field">
                 <label>表紙の色</label>
                 <div className="bh-swatches">
                   {COVER_COLORS.map((c) => (
@@ -920,6 +1111,64 @@ export default function BookShelfClient({
             <div className="bh-detail-author">{selectedBook.author}</div>
             <div className="bh-genre-tag">{selectedBook.genre}</div>
 
+            {selectedBook.status === "want" && (
+              <div className="bh-read-section" style={{ textAlign: "center" }}>
+                <div style={{ fontSize: 12, color: "#7A88A3", fontWeight: 700 }}>
+                  💭 読みたい本リストの本です
+                </div>
+                <div style={{ fontSize: 12, color: "#7A88A3", marginTop: 4 }}>
+                  買った・借りた・もらったら、本棚へ移して記録をはじめましょう
+                </div>
+                <button className="bh-read-btn" onClick={() => handleMoveToShelf(selectedBook)}>
+                  📚 本棚へ移す
+                </button>
+              </div>
+            )}
+
+            {selectedBook.status !== "want" && selectedBook.borrowed && (
+              <div className="bh-read-section" style={{ textAlign: "center" }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: "#33415C" }}>
+                  📚 図書館で借りている本です
+                </div>
+                <div style={{ fontSize: 12, color: "#7A88A3", marginTop: 4 }}>
+                  {selectedBook.due_date
+                    ? `返却日：${selectedBook.due_date.replace(/-/g, "/")}（${dueLabel(selectedBook)}）`
+                    : "返却日は未設定です"}
+                </div>
+                <button
+                  className="bh-read-btn"
+                  style={{ background: "#7FB8E0", boxShadow: "0 3px 0 #5C93BD" }}
+                  onClick={() => handleReturnBook(selectedBook)}
+                >
+                  返却した
+                </button>
+              </div>
+            )}
+
+            {selectedBook.status !== "want" && !selectedBook.borrowed && (
+              <div style={{ textAlign: "center", marginBottom: 16 }}>
+                <div style={{ fontSize: 11, color: "#B0BBCC" }}>
+                  図書館で借りた本なら、返却日を登録できます
+                </div>
+                <div style={{ display: "flex", gap: 6, justifyContent: "center", marginTop: 6, flexWrap: "wrap" }}>
+                  <input
+                    type="date"
+                    className="bh-read-date-input"
+                    value={quickDueDate}
+                    onChange={(e) => setQuickDueDate(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="bh-type-btn"
+                    style={{ background: "#7FB8E0", color: "#fff" }}
+                    onClick={() => handleSetBorrowed(selectedBook)}
+                  >
+                    借りている本にする
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="bh-affiliate-wrap">
               <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
                 <a
@@ -967,6 +1216,7 @@ export default function BookShelfClient({
               </button>
             </div>
 
+            {selectedBook.status !== "want" && (
             <div className="bh-stars">
               {[1, 2, 3, 4, 5].map((n) => (
                 <button key={n} onClick={() => handleSetRating(selectedBook, n)} style={{ background: "none", border: "none", cursor: "pointer" }}>
@@ -974,7 +1224,9 @@ export default function BookShelfClient({
                 </button>
               ))}
             </div>
+            )}
 
+            {selectedBook.status !== "want" && (
             <div className="bh-read-section" style={{ textAlign: "center" }}>
               <div style={{ fontSize: 12, color: "#7A88A3", fontWeight: 700 }}>よんだ回数</div>
               <div className="bh-read-count">{selectedBook.read_count} 回</div>
@@ -1081,7 +1333,10 @@ export default function BookShelfClient({
                 この内容で記録する +1
               </button>
             </div>
+            )}
 
+            {selectedBook.status !== "want" && (
+            <>
             <div className="bh-comments-title">読書記録</div>
             <div className="bh-log-history">
               {readingLogs.filter((l) => l.book_id === selectedBook.id).length === 0 ? (
@@ -1106,6 +1361,8 @@ export default function BookShelfClient({
                   ))
               )}
             </div>
+            </>
+            )}
 
             <div className="bh-comments-title">おもいで・コメント</div>
             {selectedBook.book_comments.length === 0 && (
@@ -1223,7 +1480,7 @@ export default function BookShelfClient({
 
       {showStats && (
         <StatsModal
-          books={books}
+          books={ownedBooks}
           readingLogs={readingLogs}
           familyMembers={familyMembers}
           annualGoal={settings.annual_goal}

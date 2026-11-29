@@ -18,6 +18,9 @@ create table if not exists public.books (
   purchase_price numeric,
   isbn text,
   cover_image_url text,
+  status text not null default 'owned',
+  borrowed boolean not null default false,
+  due_date date,
   created_at timestamptz not null default now()
 );
 

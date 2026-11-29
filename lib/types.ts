@@ -36,6 +36,8 @@ export type BookComment = {
   created_at: string;
 };
 
+export type BookStatus = "owned" | "want";
+
 export type Book = {
   id: string;
   user_id: string;
@@ -52,6 +54,11 @@ export type Book = {
   purchase_price: number | null;
   isbn: string | null;
   cover_image_url: string | null;
+  // v6: 読みたい本リスト（status）／図書館サポート（borrowed・due_date）
+  // 移行SQL（migrations_007）未実行の環境でも落ちないよう任意項目にしている
+  status?: BookStatus;
+  borrowed?: boolean;
+  due_date?: string | null;
   created_at: string;
   book_comments: BookComment[];
 };

@@ -14,6 +14,9 @@ export type NewBookInput = {
   purchase_price?: number | null;
   isbn?: string | null;
   cover_image_url?: string | null;
+  status?: "owned" | "want";
+  borrowed?: boolean;
+  due_date?: string | null;
 };
 
 export async function addBook(input: NewBookInput) {
@@ -35,6 +38,12 @@ export async function addBook(input: NewBookInput) {
     purchase_price: input.purchase_price ?? null,
     isbn: input.isbn || null,
     cover_image_url: input.cover_image_url || null,
+    status: input.status ?? "owned",
+    borrowed: input.status === "want" ? false : (input.borrowed ?? false),
+    due_date:
+      input.status === "want" || !input.borrowed
+        ? null
+        : (input.due_date ?? null),
   });
 
   if (error) throw new Error(error.message);
@@ -94,6 +103,12 @@ export async function updateBookDetails(
       publisher: input.publisher || null,
       list_price: input.list_price ?? null,
       purchase_price: input.purchase_price ?? null,
+      status: input.status ?? "owned",
+      borrowed: input.status === "want" ? false : (input.borrowed ?? false),
+      due_date:
+        input.status === "want" || !input.borrowed
+          ? null
+          : (input.due_date ?? null),
     })
     .eq("id", id);
   if (error) throw new Error(error.message);
@@ -106,6 +121,9 @@ export async function updateBook(
     rating: number;
     favorite: boolean;
     read_count: number;
+    status: "owned" | "want";
+    borrowed: boolean;
+    due_date: string | null;
   }>
 ) {
   const supabase = await createClient();
