@@ -181,6 +181,9 @@ export async function getPostData(slug: string) {
     tldr: (m.data.tldr as string[] | undefined) ?? [],
     books: (m.data.books as PostBook[] | undefined) ?? [],
     booksHeading: m.data.booksHeading as string | undefined,
+    // A8広告の表示指定。a8: "yondemy" で記事末尾にバナー、a8Mid: true で中盤にも表示
+    a8: m.data.a8 as string | undefined,
+    a8Mid: Boolean(m.data.a8Mid),
     title: m.data.title as string,
     category: m.data.category as string,
     date: m.data.date as string,

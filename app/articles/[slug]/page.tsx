@@ -11,6 +11,7 @@ import FaqSection from "@/components/FaqSection";
 import PostCard from "@/components/PostCard";
 import AdUnit from "@/components/AdUnit";
 import ArticleBooks from "@/components/ArticleBooks";
+import A8Yondemy from "@/components/A8Yondemy";
 import SiteFooter from "@/components/SiteFooter";
 
 // 記事中盤の登録CTAを差し込む位置を決める。
@@ -117,6 +118,7 @@ export default async function ArticlePage({ params }: { params: { slug: string }
                 <div style={{ fontSize: 12, color: "#7A88A3", marginTop: 6 }}>バーコードをスキャンするだけで登録できる、無料の読書記録アプリです。読み聞かせの記録にも。</div>
                 <Link className="ap-cta-mid-btn" href="/login">無料ではじめる</Link>
               </div>
+              {post.a8 === "yondemy" && post.a8Mid && <A8Yondemy variant="full" />}
               <div className="post-body" dangerouslySetInnerHTML={{ __html: contentParts[1] }} />
             </>
           ) : (
@@ -129,6 +131,8 @@ export default async function ArticlePage({ params }: { params: { slug: string }
         <FaqSection items={post.faq} />
 
         <ArticleBooks books={post.books} heading={post.booksHeading} slug={post.slug} />
+
+        {post.a8 === "yondemy" && <A8Yondemy variant={post.a8Mid ? "full" : "compact"} />}
 
         <div className="ap-cta">
           <div style={{ fontFamily: "'Zen Maru Gothic', sans-serif", fontWeight: 700, fontSize: 15 }}>📚 読んだ本、持っている本を記録してみませんか？</div>
