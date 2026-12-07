@@ -111,6 +111,22 @@ async function enrichByTitle(title: string): Promise<Partial<SearchResult> | nul
   }
 }
 
+function normalizeTitle(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[\s　]/g, "")
+    .replace(/[・:：!！?？「」『』【】()（）―-]/g, "");
+}
+
+// クエリとの一致度で並べ替えるためのスコア（小さいほど上位）
+function matchScore(queryNorm: string, title: string): number {
+  const t = normalizeTitle(title);
+  if (t === queryNorm) return 0;
+  if (t.startsWith(queryNorm)) return 1;
+  if (t.includes(queryNorm)) return 2;
+  return 3;
+}
+
 export async function GET(request: NextRequest) {
   const q = request.nextUrl.searchParams.get("q")?.trim();
 
@@ -118,8 +134,15 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "検索キーワードが必要です" }, { status: 400 });
   }
 
-  const ndlItems = await searchNdl(q);
+  // NDLとGoogle Booksを並行して検索し、結果を統合する。
+  // 以前はNDLが1件でもヒットするとGoogle Booksを探しに行かなかったため、
+  // 絵本そのものではなく関連書（図録・研究書）ばかりが返る問題があった。
+  const [ndlItems, googleResults] = await Promise.all([
+    searchNdl(q),
+    searchGoogleBooks(q),
+  ]);
 
+  let ndlResults: SearchResult[] = [];
   if (ndlItems.length > 0) {
     const top = ndlItems.slice(0, 6);
 
@@ -151,18 +174,32 @@ export async function GET(request: NextRequest) {
       })
     );
 
-    // タイトルの重複を除去
-    const seen = new Set<string>();
-    const deduped = enriched.filter((r) => {
-      if (seen.has(r.title)) return false;
-      seen.add(r.title);
-      return true;
-    });
-
-    return NextResponse.json({ results: deduped });
+    ndlResults = enriched;
   }
 
-  // NDLで見つからなければGoogle Booksにフォールバック（海外本など）
-  const googleResults = await searchGoogleBooks(q);
-  return NextResponse.json({ results: googleResults });
+  // 両方の結果を統合し、タイトルの重複を除去（表紙・ISBNがある方を優先）
+  const byTitle = new Map<string, SearchResult>();
+  for (const r of [...googleResults, ...ndlResults]) {
+    const key = normalizeTitle(r.title);
+    const existing = byTitle.get(key);
+    if (!existing) {
+      byTitle.set(key, r);
+      continue;
+    }
+    const existingRich = (existing.cover_image_url ? 1 : 0) + (existing.isbn ? 1 : 0);
+    const newRich = (r.cover_image_url ? 1 : 0) + (r.isbn ? 1 : 0);
+    if (newRich > existingRich) byTitle.set(key, r);
+  }
+
+  // クエリに一致するタイトルを上位に並べ替える（本命の本が埋もれないように）
+  const queryNorm = normalizeTitle(q);
+  const merged = [...byTitle.values()].sort((a, b) => {
+    const diff = matchScore(queryNorm, a.title) - matchScore(queryNorm, b.title);
+    if (diff !== 0) return diff;
+    const richDiff =
+      (b.cover_image_url ? 1 : 0) + (b.isbn ? 1 : 0) - ((a.cover_image_url ? 1 : 0) + (a.isbn ? 1 : 0));
+    return richDiff;
+  });
+
+  return NextResponse.json({ results: merged.slice(0, 10) });
 }
