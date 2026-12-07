@@ -45,7 +45,7 @@ async function searchNdl(query: string): Promise<NdlItem[]> {
     const res = await fetch(
       `https://ndlsearch.ndl.go.jp/api/opensearch?title=${encodeURIComponent(
         query
-      )}&cnt=10`,
+      )}&cnt=20`,
       { cache: "no-store" }
     );
     if (!res.ok) return [];
@@ -56,7 +56,11 @@ async function searchNdl(query: string): Promise<NdlItem[]> {
   }
 }
 
-async function searchGoogleBooks(query: string): Promise<SearchResult[]> {
+// ok=false は Google Books が上限エラー等で使えない合図。
+// その場合は後段の補完でも Google を呼ばず、OpenBD / NDL だけで返す。
+async function searchGoogleBooks(
+  query: string
+): Promise<{ results: SearchResult[]; ok: boolean }> {
   try {
     const res = await fetch(
       `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
@@ -64,27 +68,30 @@ async function searchGoogleBooks(query: string): Promise<SearchResult[]> {
       )}&maxResults=8&country=JP`,
       { cache: "no-store" }
     );
-    if (!res.ok) return [];
+    if (!res.ok) return { results: [], ok: false };
     const data = await res.json();
     const items = Array.isArray(data?.items) ? data.items : [];
 
-    return items
-      .filter((item: any) => item?.volumeInfo?.title)
-      .map((item: any) => {
-        const info = item.volumeInfo;
-        const isbn13 = info.industryIdentifiers?.find(
-          (id: any) => id.type === "ISBN_13"
-        )?.identifier;
-        return {
-          isbn: isbn13 || null,
-          title: info.title,
-          author: Array.isArray(info.authors) ? info.authors.join(", ") : null,
-          publisher: info.publisher || null,
-          cover_image_url: info.imageLinks?.thumbnail || null,
-        };
-      });
+    return {
+      ok: true,
+      results: items
+        .filter((item: any) => item?.volumeInfo?.title)
+        .map((item: any) => {
+          const info = item.volumeInfo;
+          const isbn13 = info.industryIdentifiers?.find(
+            (id: any) => id.type === "ISBN_13"
+          )?.identifier;
+          return {
+            isbn: isbn13 || null,
+            title: info.title,
+            author: Array.isArray(info.authors) ? info.authors.join(", ") : null,
+            publisher: info.publisher || null,
+            cover_image_url: info.imageLinks?.thumbnail || null,
+          };
+        }),
+    };
   } catch {
-    return [];
+    return { results: [], ok: false };
   }
 }
 
@@ -134,22 +141,42 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "検索キーワードが必要です" }, { status: 400 });
   }
 
+  const queryNorm = normalizeTitle(q);
+
   // NDLとGoogle Booksを並行して検索し、結果を統合する。
   // 以前はNDLが1件でもヒットするとGoogle Booksを探しに行かなかったため、
   // 絵本そのものではなく関連書（図録・研究書）ばかりが返る問題があった。
-  const [ndlItems, googleResults] = await Promise.all([
+  const [ndlItems, google] = await Promise.all([
     searchNdl(q),
     searchGoogleBooks(q),
   ]);
+  const googleResults = google.results;
+  const googleOk = google.ok;
 
   let ndlResults: SearchResult[] = [];
   if (ndlItems.length > 0) {
-    const top = ndlItems.slice(0, 6);
+    // v11の弱点: NDLの返却順のまま先頭6件だけを切り取ってから並べ替えていたため、
+    // 本命の絵本が7件目以降にいると切り捨てられていた。
+    // v13では先にクエリとの一致度で絞り込み・並べ替えてから上位8件を取る。
+    // タイトルにクエリを含まない関連書はここで落とす（Google側の結果は別に残る）。
+    const top = ndlItems
+      .filter((item) => normalizeTitle(item.title).includes(queryNorm))
+      .sort(
+        (a, b) =>
+          matchScore(queryNorm, a.title) - matchScore(queryNorm, b.title)
+      )
+      .slice(0, 8);
 
     const enriched = await Promise.all(
       top.map(async (item): Promise<SearchResult> => {
         if (item.isbn) {
-          const looked = (await lookupOpenBD(item.isbn)) ?? (await lookupGoogleBooksByIsbn(item.isbn));
+          // OpenBD（上限なし）を先に使い、Google が使えるときだけ ISBN で補完する。
+          // Google が上限エラーの時間帯でも、OpenBD 経由なら著者・表紙が付く。
+          const looked =
+            (await lookupOpenBD(item.isbn)) ??
+            (googleOk
+              ? await lookupGoogleBooksByIsbn(item.isbn)
+              : null);
           if (looked) {
             return {
               isbn: item.isbn,
@@ -162,8 +189,11 @@ export async function GET(request: NextRequest) {
         }
 
         // ISBNが取れなかった、またはISBNからの詳細取得に失敗した場合は
-        // タイトルでの補完検索を試みる（著者・表紙だけでも拾えることがある）
-        const supplement = await enrichByTitle(item.title);
+        // タイトルでの補完検索を試みる（著者・表紙だけでも拾えることがある）。
+        // Google が使えない時間帯は呼ばず、NDLのタイトルだけでも返す。
+        const supplement = googleOk
+          ? await enrichByTitle(item.title)
+          : null;
         return {
           isbn: item.isbn,
           title: item.title,
@@ -192,7 +222,6 @@ export async function GET(request: NextRequest) {
   }
 
   // クエリに一致するタイトルを上位に並べ替える（本命の本が埋もれないように）
-  const queryNorm = normalizeTitle(q);
   const merged = [...byTitle.values()].sort((a, b) => {
     const diff = matchScore(queryNorm, a.title) - matchScore(queryNorm, b.title);
     if (diff !== 0) return diff;
