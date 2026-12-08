@@ -12,20 +12,23 @@ import PostCard from "@/components/PostCard";
 import AdUnit from "@/components/AdUnit";
 import ArticleBooks from "@/components/ArticleBooks";
 import A8Yondemy from "@/components/A8Yondemy";
+import A8BabyEnglish from "@/components/A8BabyEnglish";
 import SiteFooter from "@/components/SiteFooter";
 
 // 記事中盤の登録CTAを差し込む位置を決める。
-// 3つ目の <h2> セクションの手前で本文HTMLを分割し、前半・CTA・後半の順に描画する。
-// セクションが3つ未満の記事では分割せず、CTAは末尾のみ表示する。
-function splitContentForMidCta(htmlText: string): [string, string] | null {
+// beforeSection 個目の <h2> セクションの手前で本文HTMLを分割し、前半・CTA・後半の順に描画する。
+// 既定は3つ目の手前。Baby English Labo の記事（a8: "babyenglish"）では、
+// 商品紹介セクション（3つ目）の後にバナーを出すため、4つ目の手前で分割する。
+// セクションが beforeSection 未満の記事では分割せず、CTAは末尾のみ表示する。
+function splitContentForMidCta(htmlText: string, beforeSection = 3): [string, string] | null {
   const positions: number[] = [];
   let idx = htmlText.indexOf("<h2");
   while (idx !== -1) {
     positions.push(idx);
     idx = htmlText.indexOf("<h2", idx + 3);
   }
-  if (positions.length < 3) return null;
-  const cut = positions[2];
+  if (positions.length < beforeSection) return null;
+  const cut = positions[beforeSection - 1];
   return [htmlText.slice(0, cut), htmlText.slice(cut)];
 }
 
@@ -59,7 +62,7 @@ export default async function ArticlePage({ params }: { params: { slug: string }
   }
   const category = getCategoryByLabel(post.category);
   const related = getRelatedPosts(post.category, post.slug, 3);
-  const contentParts = splitContentForMidCta(post.contentHtml);
+  const contentParts = splitContentForMidCta(post.contentHtml, post.a8 === "babyenglish" ? 4 : 3);
 
   const articleJsonLd = {
     "@context": "https://schema.org",
@@ -119,6 +122,7 @@ export default async function ArticlePage({ params }: { params: { slug: string }
                 <Link className="ap-cta-mid-btn" href="/login">無料ではじめる</Link>
               </div>
               {post.a8 === "yondemy" && post.a8Mid && <A8Yondemy variant="full" />}
+              {post.a8 === "babyenglish" && post.a8Mid && <A8BabyEnglish variant="full" />}
               <div className="post-body" dangerouslySetInnerHTML={{ __html: contentParts[1] }} />
             </>
           ) : (
@@ -133,6 +137,7 @@ export default async function ArticlePage({ params }: { params: { slug: string }
         <ArticleBooks books={post.books} heading={post.booksHeading} slug={post.slug} />
 
         {post.a8 === "yondemy" && <A8Yondemy variant={post.a8Mid ? "full" : "compact"} />}
+        {post.a8 === "babyenglish" && <A8BabyEnglish variant={post.a8Mid ? "full" : "compact"} />}
 
         <div className="ap-cta">
           <div style={{ fontFamily: "'Zen Maru Gothic', sans-serif", fontWeight: 700, fontSize: 15 }}>📚 読んだ本、持っている本を記録してみませんか？</div>
