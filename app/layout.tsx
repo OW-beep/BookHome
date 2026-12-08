@@ -5,9 +5,9 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
-  title: "ブックホーム｜家族の本棚を育てる読書記録アプリ",
+  title: "ブックホーム（BookHome）｜家族の本棚を育てる読書記録アプリ",
   description:
-    "家族みんなでも、こども専用でも。バーコードで本を登録し、読書記録・読み聞かせ記録・思い出を残せる無料の本棚アプリ。",
+    "ブックホーム（BookHome）は、家族の本棚と読み聞かせ記録を残せる無料アプリ。バーコードで本を登録し、家族みんなの読書記録・思い出を1か所にまとめられます。",
   keywords: [
     "読書記録",
     "絵本 記録",
@@ -17,18 +17,18 @@ export const metadata: Metadata = {
     "子供 読書 アプリ",
   ],
   openGraph: {
-    title: "ブックホーム｜家族の本棚を育てる読書記録アプリ",
+    title: "ブックホーム（BookHome）｜家族の本棚を育てる読書記録アプリ",
     description:
-      "家族みんなでも、こども専用でも。バーコードで本を登録し、読書記録・読み聞かせ記録・思い出を残せる無料の本棚アプリ。",
+      "ブックホーム（BookHome）は、家族の本棚と読み聞かせ記録を残せる無料アプリ。バーコードで本を登録し、家族みんなの読書記録・思い出を1か所にまとめられます。",
     type: "website",
     locale: "ja_JP",
     siteName: "ブックホーム",
   },
   twitter: {
     card: "summary_large_image",
-    title: "ブックホーム｜家族の本棚を育てる読書記録アプリ",
+    title: "ブックホーム（BookHome）｜家族の本棚を育てる読書記録アプリ",
     description:
-      "家族みんなでも、こども専用でも。バーコードで本を登録し、読書記録・思い出を残せる無料の本棚アプリ。",
+      "ブックホーム（BookHome）は、家族の本棚と読み聞かせ記録を残せる無料アプリ。バーコードで本を登録し、家族みんなの読書記録・思い出を1か所にまとめられます。",
   },
   verification: {
     google: "T4_gFHNcVTITCIBRxOFrzaCjgVKhvo4VsrtoMROauXI",
