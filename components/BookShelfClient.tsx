@@ -52,6 +52,26 @@ const SAMPLE_SPINES: { title: string; color: string; height: number; width: numb
   { title: "もこ もこもこ", color: "#F5A97F", height: 136, width: 44 },
 ];
 
+// v24: 保護者の悩み調査を反映した機能群（今夜の○冊／再読の肯定／重複警告／手放し候補／今日選ぶ人）
+// ローカル日付キー（YYYY-MM-DD）。寝る前のキューや「今日選ぶ人」は家庭の生活日で判定する
+function localDateKey(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+// 重複判定用にタイトルを正規化する（空白・大小文字のゆれを吸収）
+function normalizeTitle(t: string): string {
+  return t.replace(/[\s　]+/g, "").toLowerCase();
+}
+
+type TonightQueue = {
+  date: string; // localDateKey
+  bookIds: string[];
+  doneIds: string[];
+};
+
 type ScanStatus =
   | "idle"
   | "camera"
@@ -141,7 +161,59 @@ export default function BookShelfClient({
   const [readingType, setReadingType] = useState<"self_read" | "read_aloud">("self_read");
   const [readersList, setReadersList] = useState<string[]>([]);
   const [readerInput, setReaderInput] = useState("");
+
+  // きょうだい同時記録：前回選んだ「一緒に読んだ子」を初期値として復元する
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("bookhome:last-readers");
+      if (saved) {
+        const names = JSON.parse(saved) as string[];
+        if (Array.isArray(names)) {
+          setReadersList(
+            names.filter((n) =>
+              initialFamilyMembers.some((m) => m.name === n)
+            )
+          );
+        }
+      }
+    } catch {
+      // localStorage が使えない環境では何もしない
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [readCompleted, setReadCompleted] = useState(true);
+
+  // v24: 今夜の○冊キューを復元する（今日の分だけ。昨日の残りは静かにリセット）
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("bookhome:tonight-queue");
+      if (saved) {
+        const q = JSON.parse(saved) as TonightQueue;
+        if (q && q.date === localDateKey() && Array.isArray(q.bookIds)) {
+          setTonightQueue({
+            date: q.date,
+            bookIds: q.bookIds,
+            doneIds: Array.isArray(q.doneIds) ? q.doneIds : [],
+          });
+        }
+      }
+    } catch {
+      // localStorage が使えない環境では何もしない
+    }
+  }, []);
+
+  function saveTonightQueue(q: TonightQueue | null) {
+    setTonightQueue(q);
+    try {
+      if (q) {
+        window.localStorage.setItem("bookhome:tonight-queue", JSON.stringify(q));
+      } else {
+        window.localStorage.removeItem("bookhome:tonight-queue");
+      }
+    } catch {
+      // 保存できなくても表示自体は続ける
+    }
+  }
 
   const [showAddModal, setShowAddModal] = useState(false);
   const [addMode, setAddMode] = useState<"barcode" | "title">("barcode");
@@ -159,6 +231,9 @@ export default function BookShelfClient({
   const videoRef = useRef<HTMLVideoElement>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
   const scanLockRef = useRef(false);
+  // バーコード連続登録：「登録して、続けてスキャン」で押されたかどうか
+  const continueScanRef = useRef(false);
+  const [justAdded, setJustAdded] = useState<{ title: string; count: number } | null>(null);
   const [form, setForm] = useState<NewBookInput>({
     title: "",
     author: "",
@@ -179,6 +254,14 @@ export default function BookShelfClient({
   const [genreFilter, setGenreFilter] = useState("すべて");
   const [query, setQuery] = useState("");
   const [newComment, setNewComment] = useState("");
+  // v24: 今夜の○冊キュー（localStorage保持・日付が変わったらリセット）
+  const [tonightQueue, setTonightQueue] = useState<TonightQueue | null>(null);
+  const [showTonightPicker, setShowTonightPicker] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [pickerSelection, setPickerSelection] = useState<string[]>([]);
+  // v24: 手放し候補リスト
+  const [showDeclutter, setShowDeclutter] = useState(false);
+  const [declutterDays, setDeclutterDays] = useState(180);
 
   const selectedBook = books.find((b) => b.id === selectedId) || null;
 
@@ -204,6 +287,69 @@ export default function BookShelfClient({
     const todayKey = new Date().toISOString().slice(0, 10);
     return readingLogs.some((l) => l.read_at.slice(0, 10) === todayKey);
   }, [readingLogs]);
+
+  // v24: 今夜の○冊（削除済みの本は除いて表示する）
+  const tonightBooks = useMemo(() => {
+    if (!tonightQueue) return [];
+    return tonightQueue.bookIds
+      .map((id) => books.find((b) => b.id === id))
+      .filter((b): b is Book => !!b);
+  }, [tonightQueue, books]);
+  const tonightDoneCount = tonightBooks.filter((b) =>
+    tonightQueue?.doneIds.includes(b.id)
+  ).length;
+  const tonightRemaining = tonightBooks.length - tonightDoneCount;
+
+  // v24: きょうだいの「今日、本を選ぶ人」（日替わりで順番に回す）
+  const todayChooser = useMemo(() => {
+    if (familyMembers.length < 2) return null;
+    const now = new Date();
+    const dayNumber = Math.floor(
+      new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() /
+        86400000
+    );
+    return familyMembers[dayNumber % familyMembers.length];
+  }, [familyMembers]);
+
+  // v24: 重複登録の警告（ISBN一致、またはタイトル一致。登録自体は止めない）
+  const duplicateBooks = useMemo(() => {
+    if (editingBookId) return [];
+    const isbnDigits = (scannedIsbn ?? "").replace(/[^0-9]/g, "");
+    const titleKey = normalizeTitle(form.title);
+    if (!isbnDigits && titleKey.length < 2) return [];
+    return books.filter((b) => {
+      const sameIsbn =
+        isbnDigits.length >= 10 &&
+        (b.isbn ?? "").replace(/[^0-9]/g, "") === isbnDigits;
+      const sameTitle =
+        titleKey.length >= 2 && normalizeTitle(b.title) === titleKey;
+      return sameIsbn || sameTitle;
+    });
+  }, [books, editingBookId, scannedIsbn, form.title]);
+
+  // v24: 手放し候補（長く読まれていない本。お気に入りと借りている本は除く）
+  const declutterCandidates = useMemo(() => {
+    const cutoff = Date.now() - declutterDays * 86400000;
+    const lastReadAt = new Map<string, number>();
+    for (const log of readingLogs) {
+      const t = new Date(log.read_at).getTime();
+      if (!Number.isNaN(t) && t > (lastReadAt.get(log.book_id) ?? 0)) {
+        lastReadAt.set(log.book_id, t);
+      }
+    }
+    return ownedBooks
+      .filter((b) => !b.borrowed && !b.favorite)
+      .map((b) => ({ book: b, lastRead: lastReadAt.get(b.id) ?? null }))
+      .filter(({ book, lastRead }) => {
+        if (lastRead !== null) return lastRead < cutoff;
+        // 記録がない本は、登録から期間が過ぎていて一度も読まれていないものだけ
+        return (
+          book.read_count === 0 &&
+          new Date(book.created_at).getTime() < cutoff
+        );
+      })
+      .sort((a, b) => (a.lastRead ?? 0) - (b.lastRead ?? 0));
+  }, [ownedBooks, readingLogs, declutterDays]);
 
   const filtered = useMemo(() => {
     return books.filter((b) => {
@@ -253,11 +399,13 @@ export default function BookShelfClient({
 
   function openAddModal() {
     resetForm();
+    setJustAdded(null);
     setShowAddModal(true);
   }
 
   function openAddModalWithMode(mode: "barcode" | "title") {
     resetForm();
+    setJustAdded(null);
     setAddMode(mode);
     setShowAddModal(true);
   }
@@ -285,6 +433,7 @@ export default function BookShelfClient({
 
   function closeAddModal() {
     stopCameraScan();
+    setJustAdded(null);
     setShowAddModal(false);
   }
 
@@ -398,7 +547,9 @@ export default function BookShelfClient({
   function submitBook(e: React.FormEvent) {
     e.preventDefault();
     if (!form.title.trim()) return;
-    setShowAddModal(false);
+    const continueScan = continueScanRef.current && !editingBookId;
+    continueScanRef.current = false;
+    if (!continueScan) setShowAddModal(false);
     const payload: NewBookInput = {
       ...form,
       publisher: publisherInput.trim() || undefined,
@@ -452,6 +603,17 @@ export default function BookShelfClient({
         first_book: isFirstBook,
         via_scan: !!scannedIsbn,
       });
+      if (continueScan) {
+        // モーダルを閉じずにフォームを空にして、次のスキャンへ進む
+        setJustAdded((prev) => ({
+          title: payload.title,
+          count: (prev?.count ?? 0) + 1,
+        }));
+        resetForm();
+        setTimeout(() => {
+          startCameraScan();
+        }, 80);
+      }
       // 節目の冊数のときだけ、控えめにシェアを促す（毎回だとうるさいため）
       if (SHARE_MILESTONES.includes(newCount)) {
         setTimeout(() => {
@@ -520,8 +682,30 @@ export default function BookShelfClient({
       }
     );
 
+    // v24: 今夜の○冊に入っている本なら、記録と連動してチェックを付ける
+    if (
+      tonightQueue &&
+      tonightQueue.date === localDateKey() &&
+      tonightQueue.bookIds.includes(book.id) &&
+      !tonightQueue.doneIds.includes(book.id)
+    ) {
+      saveTonightQueue({
+        ...tonightQueue,
+        doneIds: [...tonightQueue.doneIds, book.id],
+      });
+    }
+
     setReadMinutes("");
-    setReadersList([]);
+    // 同時記録の選択は次回もそのまま使う（きょうだいで聞く家庭の手間を減らす）
+    setReadersList(readers);
+    try {
+      window.localStorage.setItem(
+        "bookhome:last-readers",
+        JSON.stringify(readers)
+      );
+    } catch {
+      // 保存できなくても記録自体には影響しない
+    }
     setReaderInput("");
     setReadCompleted(true);
     setReadDate(new Date().toISOString().slice(0, 10));
@@ -674,6 +858,32 @@ export default function BookShelfClient({
         .bh-onboard-sub-cta { margin-top: 14px; background: none; border: none; color: #5C93BD; font-family: inherit; font-weight: 700; font-size: 13px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
         .bh-onboard-note { margin-top: 10px; font-size: 11px; color: #B0BBCC; line-height: 1.6; }
         .bh-first-record-guide { background: #E8F7EC; border-radius: 14px; padding: 12px 16px; font-size: 12px; color: #3F6B4C; text-align: center; line-height: 1.7; margin-bottom: 16px; }
+        .bh-tonight { max-width: 900px; margin: 16px auto 0; padding: 0 20px; }
+        .bh-tonight-inner { background: #2E3A5C; color: #F3F0FF; border-radius: 18px; padding: 16px 18px; box-shadow: 0 4px 0 rgba(51,65,92,0.18); }
+        .bh-tonight-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+        .bh-tonight-title { font-family: 'Zen Maru Gothic', sans-serif; font-weight: 900; font-size: 16px; }
+        .bh-tonight-remaining { background: #FFC94A; color: #5C4300; font-weight: 900; font-size: 12px; padding: 4px 12px; border-radius: 999px; }
+        .bh-tonight-chooser { margin-top: 8px; font-size: 12px; color: #C9D4F2; font-weight: 700; }
+        .bh-tonight-sub { margin-top: 6px; font-size: 12px; color: #C9D4F2; line-height: 1.7; }
+        .bh-tonight-list { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+        .bh-tonight-item { display: flex; align-items: center; gap: 10px; background: rgba(255,255,255,0.08); border-radius: 12px; padding: 8px 12px; }
+        .bh-tonight-check { flex-shrink: 0; width: 28px; height: 28px; border-radius: 50%; border: 2px solid #8FA3CC; background: transparent; color: #fff; font-size: 14px; font-weight: 900; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
+        .bh-tonight-check.done { background: #7EC98C; border-color: #7EC98C; }
+        .bh-tonight-book-title { flex: 1; text-align: left; background: none; border: none; color: inherit; font-family: inherit; font-size: 14px; font-weight: 700; cursor: pointer; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .bh-tonight-book-title.done { opacity: 0.55; text-decoration: line-through; }
+        .bh-tonight-actions { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+        .bh-tonight-btn { background: #FFC94A; color: #5C4300; border: none; border-radius: 999px; padding: 9px 18px; font-family: inherit; font-weight: 900; font-size: 13px; cursor: pointer; }
+        .bh-tonight-btn-sub { background: transparent; color: #C9D4F2; border: 1px solid #5A6B94; border-radius: 999px; padding: 8px 14px; font-family: inherit; font-weight: 700; font-size: 12px; cursor: pointer; }
+        .bh-duplicate-warn { background: #FFF4E5; color: #9A7B3F; border-radius: 12px; padding: 10px 14px; font-size: 12px; line-height: 1.7; margin-bottom: 12px; }
+        .bh-reread-note { margin-top: 8px; background: #FFF4E5; color: #9A7B3F; border-radius: 12px; padding: 10px 14px; font-size: 12px; line-height: 1.7; font-weight: 700; }
+        .bh-declutter { max-width: 900px; margin: 28px auto 0; padding: 0 20px; }
+        .bh-declutter-toggle { background: #fff; border: none; border-radius: 999px; padding: 10px 18px; font-family: inherit; font-weight: 700; font-size: 13px; color: #7A88A3; cursor: pointer; box-shadow: 0 2px 0 rgba(51,65,92,0.06); }
+        .bh-declutter-inner { margin-top: 12px; background: #FFFBF3; border-radius: 18px; padding: 16px 18px; box-shadow: 0 3px 0 rgba(51,65,92,0.08); }
+        .bh-declutter-item { display: flex; align-items: center; gap: 10px; width: 100%; background: #fff; border: none; border-radius: 12px; padding: 10px 14px; margin-top: 6px; cursor: pointer; font-family: inherit; text-align: left; box-sizing: border-box; }
+        .bh-picker-item { display: flex; align-items: center; gap: 10px; width: 100%; background: #fff; border: 2px solid #E3ECF3; border-radius: 12px; padding: 10px 14px; cursor: pointer; font-family: inherit; text-align: left; box-sizing: border-box; }
+        .bh-picker-item.selected { border-color: #FFC94A; background: #FFF9EA; }
+        .bh-picker-order { flex-shrink: 0; width: 26px; height: 26px; border-radius: 50%; background: #EAF4FB; color: #7A88A3; font-weight: 900; font-size: 12px; display: flex; align-items: center; justify-content: center; }
+        .bh-picker-item.selected .bh-picker-order { background: #FFC94A; color: #5C4300; }
         .bh-fab { position: fixed; bottom: 22px; right: 22px; background: #FF8FA0; color: #fff; border: none; border-radius: 999px; padding: 14px 22px; font-family: 'Zen Maru Gothic', sans-serif; font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 6px; box-shadow: 0 6px 0 #E06B7D, 0 8px 16px rgba(255,143,160,0.4); cursor: pointer; }
         .bh-fab:active { transform: translateY(4px); box-shadow: 0 2px 0 #E06B7D; }
         .bh-modal-backdrop { position: fixed; inset: 0; background: rgba(51,65,92,0.35); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
@@ -803,19 +1013,133 @@ export default function BookShelfClient({
             <div style={{ fontWeight: 700, marginBottom: 4 }}>
               📚 図書館で借りている本（{borrowedBooks.length}冊）
             </div>
+            {(() => {
+              const urgentCount = borrowedBooks.filter(
+                (b) => b.due_date && daysUntil(b.due_date) <= 3
+              ).length;
+              return urgentCount > 0 ? (
+                <div style={{ fontWeight: 700, color: "#D9534F", marginBottom: 4 }}>
+                  ⏰ 返却日が3日以内・過ぎている本が{urgentCount}冊あります
+                </div>
+              ) : null;
+            })()}
             {borrowedBooks.map((b) => {
               const label = dueLabel(b);
-              const overdue = b.due_date ? daysUntil(b.due_date) < 0 : false;
+              const urgent = b.due_date ? daysUntil(b.due_date) <= 3 : false;
               return (
-                <div key={b.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "2px 0" }}>
+                <div key={b.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "2px 6px", borderRadius: 8, background: urgent ? "#FFF1F1" : "transparent" }}>
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>『{b.title}』</span>
-                  <span style={{ flexShrink: 0, fontWeight: 700, color: overdue ? "#D9534F" : "#33415C" }}>
+                  <span style={{ flexShrink: 0, fontWeight: 700, color: urgent ? "#D9534F" : "#33415C" }}>
                     {b.due_date ? `返却日 ${formatDueDate(b.due_date)}` : "返却日 未設定"}
                     {label ? `（${label}）` : ""}
                   </span>
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {totalBooks > 0 && (
+        <div className="bh-tonight">
+          <div className="bh-tonight-inner">
+            <div className="bh-tonight-head">
+              <span className="bh-tonight-title">
+                🌙 今夜の{tonightBooks.length > 0 ? `${tonightBooks.length}冊` : "○冊"}
+              </span>
+              {tonightBooks.length > 0 &&
+                (tonightRemaining > 0 ? (
+                  <span className="bh-tonight-remaining">あと{tonightRemaining}冊</span>
+                ) : (
+                  <span className="bh-tonight-remaining">おしまい🌙</span>
+                ))}
+            </div>
+            {todayChooser && (
+              <div className="bh-tonight-chooser">
+                🎲 今日、本を選ぶ人は {todayChooser.emoji} {todayChooser.name} さん
+              </div>
+            )}
+            {tonightBooks.length === 0 ? (
+              <>
+                <div className="bh-tonight-sub">
+                  寝る前に読む本を、先に選んで並べておけます。
+                  「あと◯冊」で終わりが見えるので、終わりの約束がしやすくなります。
+                </div>
+                <div className="bh-tonight-actions">
+                  <button
+                    type="button"
+                    className="bh-tonight-btn"
+                    onClick={() => {
+                      setPickerSelection([]);
+                      setPickerQuery("");
+                      setShowTonightPicker(true);
+                    }}
+                  >
+                    今夜読む本を選ぶ
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="bh-tonight-list">
+                  {tonightBooks.map((b) => {
+                    const done = tonightQueue?.doneIds.includes(b.id) ?? false;
+                    return (
+                      <div className="bh-tonight-item" key={b.id}>
+                        <button
+                          type="button"
+                          className={`bh-tonight-check ${done ? "done" : ""}`}
+                          aria-label={done ? "読んだチェックを外す" : "読んだらチェック"}
+                          onClick={() => {
+                            if (!tonightQueue) return;
+                            saveTonightQueue({
+                              ...tonightQueue,
+                              doneIds: done
+                                ? tonightQueue.doneIds.filter((id) => id !== b.id)
+                                : [...tonightQueue.doneIds, b.id],
+                            });
+                          }}
+                        >
+                          {done ? "✓" : ""}
+                        </button>
+                        <button
+                          type="button"
+                          className={`bh-tonight-book-title ${done ? "done" : ""}`}
+                          onClick={() => setSelectedId(b.id)}
+                        >
+                          {b.cover_emoji} 『{b.title}』
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="bh-tonight-sub">
+                  {tonightRemaining > 0
+                    ? "タイトルをタップして記録すると、自動でチェックが付きます。"
+                    : "今夜の分は全部読めました。おやすみなさい🌙"}
+                </div>
+                <div className="bh-tonight-actions">
+                  <button
+                    type="button"
+                    className="bh-tonight-btn-sub"
+                    onClick={() => {
+                      setPickerSelection(tonightQueue?.bookIds ?? []);
+                      setPickerQuery("");
+                      setShowTonightPicker(true);
+                    }}
+                  >
+                    選び直す
+                  </button>
+                  <button
+                    type="button"
+                    className="bh-tonight-btn-sub"
+                    onClick={() => saveTonightQueue(null)}
+                  >
+                    クリア
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -968,6 +1292,71 @@ export default function BookShelfClient({
         )}
       </div>
 
+      {shelfTab === "shelf" && totalBooks > 0 && (
+        <div className="bh-declutter">
+          <button
+            type="button"
+            className="bh-declutter-toggle"
+            onClick={() => setShowDeclutter((v) => !v)}
+          >
+            🧺 本棚の見直し（しばらく読んでいない本）
+            {declutterCandidates.length > 0 ? ` ${declutterCandidates.length}冊` : ""}{" "}
+            {showDeclutter ? "▲" : "▼"}
+          </button>
+          {showDeclutter && (
+            <div className="bh-declutter-inner">
+              <div style={{ fontSize: 12, color: "#7A88A3", lineHeight: 1.7 }}>
+                しばらく読んでいない本の一覧です。手放す・譲る・しまっておく、どれもOK。
+                本棚の見直しの参考にどうぞ（お気に入りと、借りている本は除いています）。
+              </div>
+              <div className="bh-genre-chips" style={{ marginTop: 10 }}>
+                {[
+                  { days: 90, label: "3か月" },
+                  { days: 180, label: "6か月" },
+                  { days: 365, label: "1年" },
+                ].map((opt) => (
+                  <button
+                    key={opt.days}
+                    type="button"
+                    className={`bh-chip ${declutterDays === opt.days ? "active" : ""}`}
+                    onClick={() => setDeclutterDays(opt.days)}
+                  >
+                    {opt.label}以上
+                  </button>
+                ))}
+              </div>
+              {declutterCandidates.length === 0 ? (
+                <div style={{ fontSize: 13, color: "#7A88A3", marginTop: 14 }}>
+                  この期間で当てはまる本はありませんでした。
+                </div>
+              ) : (
+                declutterCandidates.map(({ book, lastRead }) => (
+                  <button
+                    key={book.id}
+                    type="button"
+                    className="bh-declutter-item"
+                    onClick={() => setSelectedId(book.id)}
+                  >
+                    <span style={{ fontSize: 18 }}>{book.cover_emoji}</span>
+                    <span style={{ flex: 1, minWidth: 0 }}>
+                      <span style={{ display: "block", fontWeight: 700, fontSize: 13, color: "#33415C", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        『{book.title}』
+                      </span>
+                      <span style={{ display: "block", fontSize: 11, color: "#7A88A3", marginTop: 2 }}>
+                        {lastRead
+                          ? `最後に読んだ日 ${localDateKey(new Date(lastRead)).replace(/-/g, "/")}`
+                          : "まだ記録がありません"}
+                        {" ／ "}これまでに{book.read_count}回
+                      </span>
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {!isBrandNew && <RecommendedBooks />}
 
       {!(shelfTab === "shelf" && totalBooks === 0) && (
@@ -983,6 +1372,15 @@ export default function BookShelfClient({
             <div className="bh-modal-title">
               <Sparkles size={18} color="#FFC94A" /> {editingBookId ? "本を編集する" : "本を登録する"}
             </div>
+
+            {justAdded && (
+              <div style={{ background: "#E7F6EC", color: "#2E7D4F", borderRadius: 12, padding: "10px 14px", fontSize: 13, fontWeight: 700, marginBottom: 12 }}>
+                ✅ 『{justAdded.title}』を登録しました（続けて{justAdded.count}冊目）
+                <div style={{ fontWeight: 400, fontSize: 12, marginTop: 2 }}>
+                  次の本のバーコードを映してください。終わるときは右上の×で閉じます。
+                </div>
+              </div>
+            )}
 
             {!editingBookId && (
               <>
@@ -1194,9 +1592,44 @@ export default function BookShelfClient({
                   ))}
                 </div>
               </div>
+              {duplicateBooks.length > 0 && (
+                <div className="bh-duplicate-warn">
+                  📚 『{duplicateBooks[0].title}』は
+                  {duplicateBooks[0].status === "want"
+                    ? "読みたい本リスト"
+                    : "すでに本棚"}
+                  にあります
+                  {duplicateBooks.length > 1 ? `（${duplicateBooks.length}冊）` : ""}。
+                  きょうだい用など、2冊目として登録することもできます。
+                </div>
+              )}
               <button className="bh-submit-btn" type="submit" disabled={isPending}>
                 {isPending ? "保存中..." : editingBookId ? "この内容で保存する" : "この内容で登録する"}
               </button>
+              {!editingBookId && (
+                <button
+                  type="submit"
+                  disabled={isPending}
+                  onClick={() => {
+                    continueScanRef.current = true;
+                  }}
+                  style={{
+                    width: "100%",
+                    marginTop: 8,
+                    background: "#fff",
+                    color: "#33415C",
+                    border: "2px solid #7FB8E0",
+                    borderRadius: 14,
+                    padding: "11px 0",
+                    fontFamily: "inherit",
+                    fontWeight: 700,
+                    fontSize: 14,
+                    cursor: "pointer",
+                  }}
+                >
+                  📷 登録して、続けて次の本をスキャン
+                </button>
+              )}
             </form>
           </div>
         </div>
@@ -1348,6 +1781,36 @@ export default function BookShelfClient({
             <div className="bh-read-section" style={{ textAlign: "center" }}>
               <div style={{ fontSize: 12, color: "#7A88A3", fontWeight: 700 }}>よんだ回数</div>
               <div className="bh-read-count">{selectedBook.read_count} 回</div>
+              {(() => {
+                const logCount = readingLogs.filter(
+                  (l) => l.book_id === selectedBook.id
+                ).length;
+                const times = Math.max(selectedBook.read_count, logCount);
+                if (times >= 5) {
+                  return (
+                    <div className="bh-reread-note">
+                      🔁 これまでに{times}回読んだよ。大のお気に入りだね。
+                      同じ本を何度も読むのは、言葉とお話が体にしみ込む大切な時間です。
+                    </div>
+                  );
+                }
+                if (times >= 2) {
+                  return (
+                    <div className="bh-reread-note">
+                      🔁 これまでに{times}回読んだよ。
+                      同じ本ばかりでも大丈夫。繰り返し読むことで、言葉の響きやお話の流れが少しずつ自分のものになっていきます。
+                    </div>
+                  );
+                }
+                if (times === 1) {
+                  return (
+                    <div className="bh-reread-note">
+                      🌱 はじめて読んだ1冊。気に入ったら、また読んであげてくださいね。
+                    </div>
+                  );
+                }
+                return null;
+              })()}
 
               <div className="bh-read-type-row">
                 <button
@@ -1385,7 +1848,12 @@ export default function BookShelfClient({
               </div>
 
               {familyMembers.length > 0 && (
-                <div className="bh-readers-row" style={{ marginTop: 10 }}>
+                <div style={{ fontSize: 11, color: "#7A88A3", fontWeight: 700, marginTop: 10 }}>
+                  一緒に読んだ子（きょうだい同時に選べます）
+                </div>
+              )}
+              {familyMembers.length > 0 && (
+                <div className="bh-readers-row" style={{ marginTop: 6 }}>
                   {familyMembers.map((m) => {
                     const selected = readersList.includes(m.name);
                     return (
@@ -1511,6 +1979,87 @@ export default function BookShelfClient({
           </div>
         </div>
       )}
+      {showTonightPicker && (
+        <div className="bh-modal-backdrop" onClick={() => setShowTonightPicker(false)}>
+          <div className="bh-modal" onClick={(e) => e.stopPropagation()}>
+            <button className="bh-modal-close" onClick={() => setShowTonightPicker(false)}><X size={16} /></button>
+            <div className="bh-modal-title">🌙 今夜読む本を選ぶ</div>
+            <div style={{ fontSize: 12, color: "#7A88A3", lineHeight: 1.7, marginBottom: 12 }}>
+              読む順にタップして選んでください（最大10冊）。
+              {todayChooser
+                ? `今日選ぶ人は ${todayChooser.emoji} ${todayChooser.name} さんです。`
+                : ""}
+            </div>
+            <div className="bh-search" style={{ marginBottom: 12 }}>
+              <Search size={16} color="#B0BBCC" />
+              <input
+                placeholder="タイトル・作者でさがす"
+                value={pickerQuery}
+                onChange={(e) => setPickerQuery(e.target.value)}
+              />
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: "46vh", overflowY: "auto" }}>
+              {ownedBooks
+                .filter((b) =>
+                  (b.title + (b.author ?? ""))
+                    .toLowerCase()
+                    .includes(pickerQuery.toLowerCase())
+                )
+                .map((b) => {
+                  const order = pickerSelection.indexOf(b.id);
+                  const selected = order >= 0;
+                  return (
+                    <button
+                      key={b.id}
+                      type="button"
+                      className={`bh-picker-item ${selected ? "selected" : ""}`}
+                      onClick={() =>
+                        setPickerSelection((prev) =>
+                          selected
+                            ? prev.filter((id) => id !== b.id)
+                            : prev.length >= 10
+                              ? prev
+                              : [...prev, b.id]
+                        )
+                      }
+                    >
+                      <span className="bh-picker-order">{selected ? order + 1 : "＋"}</span>
+                      <span style={{ fontSize: 18 }}>{b.cover_emoji}</span>
+                      <span style={{ flex: 1, minWidth: 0, fontWeight: 700, fontSize: 13, color: "#33415C", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        『{b.title}』
+                      </span>
+                      {b.borrowed && (
+                        <span style={{ fontSize: 10, color: "#7A88A3", flexShrink: 0 }}>図書館</span>
+                      )}
+                    </button>
+                  );
+                })}
+            </div>
+            <button
+              type="button"
+              className="bh-submit-btn"
+              disabled={pickerSelection.length === 0}
+              style={pickerSelection.length === 0 ? { opacity: 0.5 } : undefined}
+              onClick={() => {
+                saveTonightQueue({
+                  date: localDateKey(),
+                  bookIds: pickerSelection,
+                  doneIds: (tonightQueue?.doneIds ?? []).filter((id) =>
+                    pickerSelection.includes(id)
+                  ),
+                });
+                setShowTonightPicker(false);
+                trackEvent("tonight_queue_set", { count: pickerSelection.length });
+              }}
+            >
+              {pickerSelection.length > 0
+                ? `今夜の${pickerSelection.length}冊に決める`
+                : "本を選んでください"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {showFamily && (
         <FamilyModal
           members={familyMembers}

@@ -4,6 +4,25 @@ import { useMemo, useState } from "react";
 import { X, TrendingUp } from "lucide-react";
 import { Book, ReadingLog, FamilyMember } from "@/lib/types";
 import { computeBadges, buildCalendarData, computeCurrentStreak } from "@/lib/gamification";
+import { generateMonthlyShareImage } from "@/lib/shareImage";
+import { trackEvent } from "@/lib/analytics";
+
+function csvCell(value: string | number | null | undefined): string {
+  const s = value == null ? "" : String(value);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function downloadCsv(filename: string, rows: (string | number | null | undefined)[][]) {
+  const body = rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
+  // Excelで文字化けしないようBOM付きUTF-8
+  const blob = new Blob(["\uFEFF" + body], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 function yen(n: number) {
   return `¥${Math.round(n).toLocaleString("ja-JP")}`;
@@ -35,6 +54,9 @@ export default function StatsModal({
   const [editingGoal, setEditingGoal] = useState(annualGoal == null);
   const [tab, setTab] = useState<"stats" | "achievements" | "review">("stats");
   const [monthOffset, setMonthOffset] = useState(0);
+  // 月次まとめ共有画像：プレビューと、メンバー名を入れるかどうか（既定OFF）
+  const [monthlyImage, setMonthlyImage] = useState<string | null>(null);
+  const [includeNames, setIncludeNames] = useState(false);
 
   const badges = useMemo(() => computeBadges(books, readingLogs), [books, readingLogs]);
   const calendarDays = useMemo(() => buildCalendarData(readingLogs), [readingLogs]);
@@ -181,6 +203,16 @@ export default function StatsModal({
       }))
       .sort((a, b) => b.count - a.count);
 
+    const perBook = new Map<string, number>();
+    logs.forEach((l) => perBook.set(l.book_id, (perBook.get(l.book_id) ?? 0) + 1));
+    const topBooks = Array.from(perBook.entries())
+      .map(([bookId, count]) => ({
+        title: books.find((b) => b.id === bookId)?.title ?? "（削除された本）",
+        count,
+      }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 3);
+
     return {
       y,
       m,
@@ -190,12 +222,99 @@ export default function StatsModal({
       bookCount,
       minutes,
       memberCounts,
+      topBooks,
       daysInMonth: new Date(y, m + 1, 0).getDate(),
       firstDow: new Date(y, m, 1).getDay(),
       isCurrentMonth: monthOffset === 0,
       today: new Date().getDate(),
     };
-  }, [readingLogs, familyMembers, monthOffset]);
+  }, [readingLogs, familyMembers, monthOffset, books]);
+
+  function makeMonthlyImage(withNames: boolean) {
+    const url = generateMonthlyShareImage({
+      year: monthly.y,
+      month: monthly.m + 1,
+      count: monthly.count,
+      bookKinds: monthly.bookCount,
+      topBooks: monthly.topBooks,
+      memberCounts: withNames
+        ? monthly.memberCounts
+            .filter(({ count }) => count > 0)
+            .map(({ member, count }) => ({
+              name: member.name,
+              emoji: member.emoji,
+              count,
+            }))
+        : null,
+    });
+    setMonthlyImage(url);
+    trackEvent("monthly_share_image_created", { with_names: withNames });
+  }
+
+  async function shareMonthlyImage() {
+    if (!monthlyImage) return;
+    try {
+      const res = await fetch(monthlyImage);
+      const blob = await res.blob();
+      const file = new File([blob], "bookhome-monthly.png", { type: "image/png" });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: "今月の読み聞かせまとめ",
+          text: `${monthly.y}年${monthly.m + 1}月は${monthly.count}回読みました📚 #ブックホーム`,
+        });
+        return;
+      }
+    } catch {
+      // 共有が使えない場合はダウンロードにフォールバック
+    }
+    const a = document.createElement("a");
+    a.href = monthlyImage;
+    a.download = `bookhome-${monthly.y}-${String(monthly.m + 1).padStart(2, "0")}.png`;
+    a.click();
+  }
+
+  function exportBooksCsv() {
+    const rows: (string | number | null | undefined)[][] = [
+      ["タイトル", "著者", "出版社", "ISBN", "ジャンル", "状態", "借りている", "返却日", "読んだ回数", "お気に入り", "評価", "登録日"],
+      ...books.map((b) => [
+        b.title,
+        b.author,
+        b.publisher,
+        b.isbn,
+        b.genre,
+        (b.status ?? "owned") === "want" ? "読みたい" : "本棚",
+        b.borrowed ? "はい" : "",
+        b.due_date,
+        b.read_count,
+        b.favorite ? "はい" : "",
+        b.rating || "",
+        b.created_at?.slice(0, 10),
+      ]),
+    ];
+    downloadCsv("bookhome-books.csv", rows);
+    trackEvent("csv_exported", { kind: "books" });
+  }
+
+  function exportLogsCsv() {
+    const titleOf = (id: string) =>
+      books.find((b) => b.id === id)?.title ?? "（削除された本）";
+    const rows: (string | number | null | undefined)[][] = [
+      ["日付", "本のタイトル", "読み方", "一緒に読んだ子", "時間（分）", "さいごまで読んだ"],
+      ...[...readingLogs]
+        .sort((a, b) => a.read_at.localeCompare(b.read_at))
+        .map((l) => [
+          l.read_at.slice(0, 10),
+          titleOf(l.book_id),
+          l.reading_type === "read_aloud" ? "読み聞かせ" : "一人読み",
+          (l.readers ?? []).join("・"),
+          l.minutes,
+          l.completed ? "はい" : "",
+        ]),
+    ];
+    downloadCsv("bookhome-reading-logs.csv", rows);
+    trackEvent("csv_exported", { kind: "logs" });
+  }
 
   const monthHours = Math.floor(monthly.minutes / 60);
   const monthMins = monthly.minutes % 60;
@@ -368,9 +487,9 @@ export default function StatsModal({
         {tab === "review" && (
           <>
             <div className="stats-month-nav">
-              <button type="button" className="stats-month-btn" onClick={() => setMonthOffset((o) => o - 1)} aria-label="前の月">◀</button>
+              <button type="button" className="stats-month-btn" onClick={() => { setMonthOffset((o) => o - 1); setMonthlyImage(null); }} aria-label="前の月">◀</button>
               <div className="stats-month-title">{monthly.y}年{monthly.m + 1}月</div>
-              <button type="button" className="stats-month-btn" disabled={monthly.isCurrentMonth} onClick={() => setMonthOffset((o) => Math.min(0, o + 1))} aria-label="次の月">▶</button>
+              <button type="button" className="stats-month-btn" disabled={monthly.isCurrentMonth} onClick={() => { setMonthOffset((o) => Math.min(0, o + 1)); setMonthlyImage(null); }} aria-label="次の月">▶</button>
             </div>
 
             <div className="stats-grid">
@@ -436,6 +555,49 @@ export default function StatsModal({
                   </div>
                 ))}
               </div>
+            )}
+
+            <div className="stats-section-title">この月のまとめ画像</div>
+            {monthly.count === 0 ? (
+              <div className="stats-empty">この月の記録がまだありません</div>
+            ) : (
+              <>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#33415C", cursor: "pointer", marginBottom: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={includeNames}
+                    onChange={(e) => {
+                      setIncludeNames(e.target.checked);
+                      if (monthlyImage) makeMonthlyImage(e.target.checked);
+                    }}
+                  />
+                  メンバー名を画像に入れる（既定は入れません）
+                </label>
+                {!monthlyImage ? (
+                  <button
+                    type="button"
+                    onClick={() => makeMonthlyImage(includeNames)}
+                    style={{ width: "100%", background: "#FF8FA0", color: "#fff", border: "none", borderRadius: 14, padding: "11px 0", fontFamily: "inherit", fontWeight: 700, fontSize: 14, cursor: "pointer" }}
+                  >
+                    🖼️ まとめ画像を作る
+                  </button>
+                ) : (
+                  <>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={monthlyImage} alt="今月のまとめ画像" style={{ width: "100%", borderRadius: 16, display: "block" }} />
+                    <div style={{ fontSize: 11, color: "#7A88A3", margin: "6px 0" }}>
+                      内容を確認してから共有・保存してください。
+                    </div>
+                    <button
+                      type="button"
+                      onClick={shareMonthlyImage}
+                      style={{ width: "100%", background: "#33415C", color: "#fff", border: "none", borderRadius: 14, padding: "11px 0", fontFamily: "inherit", fontWeight: 700, fontSize: 14, cursor: "pointer" }}
+                    >
+                      共有・保存する
+                    </button>
+                  </>
+                )}
+              </>
             )}
           </>
         )}
@@ -523,6 +685,27 @@ export default function StatsModal({
                 ))}
               </div>
             )}
+
+            <div className="stats-section-title">データの持ち出し（CSV）</div>
+            <div style={{ fontSize: 11, color: "#7A88A3", marginBottom: 8 }}>
+              本棚と読み聞かせ記録はいつでもCSVでダウンロードできます。Excel等で開けます。
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                type="button"
+                onClick={exportBooksCsv}
+                style={{ flex: 1, background: "#fff", color: "#33415C", border: "2px solid #7FB8E0", borderRadius: 12, padding: "10px 0", fontFamily: "inherit", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
+              >
+                📚 本棚CSV
+              </button>
+              <button
+                type="button"
+                onClick={exportLogsCsv}
+                style={{ flex: 1, background: "#fff", color: "#33415C", border: "2px solid #7EC98C", borderRadius: 12, padding: "10px 0", fontFamily: "inherit", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
+              >
+                📖 記録CSV
+              </button>
+            </div>
           </>
         )}
       </div>
