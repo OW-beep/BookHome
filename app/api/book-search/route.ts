@@ -1,234 +1,362 @@
-import { NextRequest, NextResponse } from "next/server";
-import { lookupOpenBD, lookupGoogleBooksByIsbn } from "@/lib/bookLookup";
+import { NextRequest, NextResponse} from "next/server";
+import {
+googleBooksKeyParam,
+lookupGoogleBooksByIsbn,
+lookupOpenBDBatch,
+} from "@/lib/bookLookup";
 
 type SearchResult = {
-  isbn: string | null;
-  title: string;
-  author: string | null;
-  publisher: string | null;
-  cover_image_url: string | null;
+isbn: string | null;
+title: string;
+author: string | null;
+publisher: string | null;
+cover_image_url: string | null;
 };
 
 type NdlItem = {
-  title: string;
-  isbn: string | null;
+title: string;
+isbn: string | null;
+author: string | null;
+publisher: string | null;
 };
 
+// ---------- ISBN の抽出・検証 ----------
+// NDL の description には年・巻数など数字が多く、単純な正規表現だと
+// 誤抽出しやすい。候補を拾ったうえでチェックディジットで検証する。
+
+function isValidIsbn13(digits: string): boolean {
+if (!/^97[89]\d{10}$/.test(digits)) return false;
+let sum = 0;
+for (let i = 0; i < 12; i++) {
+sum += Number(digits[i]) * (i % 2 === 0? 1: 3);
+}
+return (10 - (sum % 10)) % 10 === Number(digits[12]);
+}
+
+function isValidIsbn10(digits: string): boolean {
+if (!/^\d{9}[\dX]$/.test(digits)) return false;
+let sum = 0;
+for (let i = 0; i < 10; i++) {
+const d = digits[i] === "X"? 10: Number(digits[i]);
+sum += d * (10 - i);
+}
+return sum % 11 === 0;
+}
+
+// ISBN-10 は OpenBD 等で扱いやすい ISBN-13 に変換して返す
+function isbn10To13(digits10: string): string {
+const core = `978${digits10.slice(0, 9)}`;
+let sum = 0;
+for (let i = 0; i < 12; i++) {
+sum += Number(core[i]) * (i % 2 === 0? 1: 3);
+}
+return core + String((10 - (sum % 10)) % 10);
+}
+
+// テキスト中から有効な ISBN を探し、ISBN-13（ハイフンなし）で返す
+function extractIsbn(text: string): string | null {
+if (!text) return null;
+
+// ISBN-13（978/979 始まり、ハイフン・空白区切り可）を優先
+const candidates13 = text.match(/97[89](?:[-\s]?\d){10}/g)?? [];
+for (const candidate of candidates13) {
+const digits = candidate.replace(/[-\s]/g, "");
+if (isValidIsbn13(digits)) return digits;
+}
+
+// ISBN-10（前後が数字でないものだけ。長い数字列の一部を拾わない）
+const candidates10 =
+text.match(/(?<![\d-])\d(?:[-\s]?\d){8}[-\s]?[\dXx](?![\dXx-])/g)?? [];
+for (const candidate of candidates10) {
+const digits = candidate.replace(/[-\s]/g, "").toUpperCase();
+if (isValidIsbn10(digits)) return isbn10To13(digits);
+}
+
+return null;
+}
+
+// ---------- NDL OpenSearch のパース ----------
+
+function decodeXml(text: string): string {
+return text
+.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+.replace(/&lt;/g, "<")
+.replace(/&gt;/g, ">")
+.replace(/&quot;/g, '"')
+.replace(/&apos;/g, "'")
+.replace(/&#x([0-9a-fA-F]+);/g, (_, hex) =>
+String.fromCodePoint(parseInt(hex, 16))
+)
+.replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+.replace(/&amp;/g, "&")
+.trim();
+}
+
+function firstTagText(block: string, tag: string): string | null {
+const match = block.match(
+new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`)
+);
+if (!match) return null;
+const text = decodeXml(match[1]);
+return text || null;
+}
+
 function parseNdlOpenSearch(xml: string): NdlItem[] {
-  const items: NdlItem[] = [];
-  const itemBlocks = xml.match(/<item>[\s\S]*?<\/item>/g) ?? [];
+const items: NdlItem[] = [];
+const itemBlocks = xml.match(/<item>[\s\S]*?<\/item>/g)?? [];
 
-  for (const block of itemBlocks) {
-    const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/);
-    if (!titleMatch) continue;
-    const title = titleMatch[1]
-      .replace(/<!\[CDATA\[/g, "")
-      .replace(/\]\]>/g, "")
-      .trim();
-    if (!title) continue;
+for (const block of itemBlocks) {
+const title = firstTagText(block, "title");
+if (!title) continue;
 
-    // description の先頭付近に "巻,出版社,年,ISBN" のような形式で入っていることが多い。
-    // ISBNはハイフンあり/なし両方のパターンに対応する
-    const descMatch = block.match(/<description>([\s\S]*?)<\/description>/);
-    const descText = descMatch ? descMatch[1] : "";
-    const isbnMatch = descText.match(/97[89][\d-]{10,17}|(\d{9}[\dXx])/);
-    const isbn = isbnMatch ? isbnMatch[0].replace(/-/g, "").toUpperCase() : null;
+// ISBN は dc:identifier（xsi:type="dcndl:ISBN" 等）を最優先で拾う。
+// v20 までは description 内の正規表現のみで、本番では全件抽出に失敗していた。
+let isbn: string | null = null;
+const identifiers = [
+...block.matchAll(/<dc:identifier([^>]*)>([\s\S]*?)<\/dc:identifier>/g),
+].map((m) => ({ attrs: m[1], text: decodeXml(m[2])}));
+// ISBN と明示されたものを先に、次に種別不明のものを見る
+// （JPNO・NDLBibID・ISSN 等は ISBN の形をしていないので検証で弾かれる）
+const ordered = [
+...identifiers.filter((id) => /ISBN/i.test(id.attrs)),
+...identifiers.filter((id) =>!/ISBN/i.test(id.attrs)),
+];
+for (const id of ordered) {
+isbn = extractIsbn(id.text);
+if (isbn) break;
+}
 
-    items.push({ title, isbn });
-  }
+// dc:identifier で取れなければ description からも探す（従来経路）
+if (!isbn) {
+const desc = firstTagText(block, "description");
+if (desc) isbn = extractIsbn(desc);
+}
 
-  return items;
+// 著者・出版社は NDL 側にも入っていることが多いので、
+// OpenBD / Google で補完できなかったときの受け皿として持っておく
+const author = firstTagText(block, "dc:creator");
+const publisher = firstTagText(block, "dc:publisher");
+
+items.push({ title, isbn, author, publisher});
+}
+
+return items;
 }
 
 async function searchNdl(query: string): Promise<NdlItem[]> {
-  try {
-    const res = await fetch(
-      `https://ndlsearch.ndl.go.jp/api/opensearch?title=${encodeURIComponent(
-        query
-      )}&cnt=20`,
-      { cache: "no-store" }
-    );
-    if (!res.ok) return [];
-    const xml = await res.text();
-    return parseNdlOpenSearch(xml);
-  } catch {
-    return [];
-  }
+try {
+// cnt=20 だと「はらぺこあおむし」「ぐりとぐら」のような定番絵本でも
+// 展覧会図録・研究書ばかりが上位を占め、本命が20件の外に出てしまう。
+// 100件取得して、一致度ランキングで本命を拾い上げる。
+const res = await fetch(
+`https://ndlsearch.ndl.go.jp/api/opensearch?title=${encodeURIComponent(
+query
+)}&cnt=100`,
+{ cache: "no-store"}
+);
+if (!res.ok) return [];
+const xml = await res.text();
+return parseNdlOpenSearch(xml);
+} catch {
+return [];
+}
 }
 
 // ok=false は Google Books が上限エラー等で使えない合図。
 // その場合は後段の補完でも Google を呼ばず、OpenBD / NDL だけで返す。
 async function searchGoogleBooks(
-  query: string
-): Promise<{ results: SearchResult[]; ok: boolean }> {
-  try {
-    const res = await fetch(
-      `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
-        query
-      )}&maxResults=8&country=JP`,
-      { cache: "no-store" }
-    );
-    if (!res.ok) return { results: [], ok: false };
-    const data = await res.json();
-    const items = Array.isArray(data?.items) ? data.items : [];
+query: string
+): Promise<{ results: SearchResult[]; ok: boolean}> {
+try {
+const res = await fetch(
+`https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
+query
+)}&maxResults=8&country=JP${googleBooksKeyParam()}`,
+{ cache: "no-store"}
+);
+if (!res.ok) return { results: [], ok: false};
+const data = await res.json();
+const items = Array.isArray(data?.items)? data.items: [];
 
-    return {
-      ok: true,
-      results: items
-        .filter((item: any) => item?.volumeInfo?.title)
-        .map((item: any) => {
-          const info = item.volumeInfo;
-          const isbn13 = info.industryIdentifiers?.find(
-            (id: any) => id.type === "ISBN_13"
-          )?.identifier;
-          return {
-            isbn: isbn13 || null,
-            title: info.title,
-            author: Array.isArray(info.authors) ? info.authors.join(", ") : null,
-            publisher: info.publisher || null,
-            cover_image_url: info.imageLinks?.thumbnail || null,
-          };
-        }),
-    };
-  } catch {
-    return { results: [], ok: false };
-  }
+return {
+ok: true,
+results: items
+.filter((item: any) => item?.volumeInfo?.title)
+.map((item: any) => {
+const info = item.volumeInfo;
+const identifiers = Array.isArray(info.industryIdentifiers)
+? info.industryIdentifiers
+: [];
+const isbn13 = identifiers.find(
+(id: any) => id.type === "ISBN_13"
+)?.identifier;
+const isbn10 = identifiers.find(
+(id: any) => id.type === "ISBN_10"
+)?.identifier;
+const isbn =
+(isbn13 && extractIsbn(String(isbn13))) ||
+(isbn10 && extractIsbn(String(isbn10))) ||
+null;
+return {
+isbn,
+title: info.title,
+author: Array.isArray(info.authors)? info.authors.join(", "): null,
+publisher: info.publisher || null,
+cover_image_url: info.imageLinks?.thumbnail || null,
+};
+}),
+};
+} catch {
+return { results: [], ok: false};
+}
 }
 
 async function enrichByTitle(title: string): Promise<Partial<SearchResult> | null> {
-  try {
-    const res = await fetch(
-      `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
-        `intitle:"${title}"`
-      )}&maxResults=1&country=JP`,
-      { cache: "no-store" }
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    const item = data?.items?.[0];
-    if (!item?.volumeInfo) return null;
-    const info = item.volumeInfo;
-    return {
-      author: Array.isArray(info.authors) ? info.authors.join(", ") : null,
-      publisher: info.publisher || null,
-      cover_image_url: info.imageLinks?.thumbnail || null,
-    };
-  } catch {
-    return null;
-  }
+try {
+const res = await fetch(
+`https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
+`intitle:"${title}"`
+)}&maxResults=1&country=JP${googleBooksKeyParam()}`,
+{ cache: "no-store"}
+);
+if (!res.ok) return null;
+const data = await res.json();
+const item = data?.items?.[0];
+if (!item?.volumeInfo) return null;
+const info = item.volumeInfo;
+return {
+author: Array.isArray(info.authors)? info.authors.join(", "): null,
+publisher: info.publisher || null,
+cover_image_url: info.imageLinks?.thumbnail || null,
+};
+} catch {
+return null;
+}
 }
 
 function normalizeTitle(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/[\s　]/g, "")
-    .replace(/[・:：!！?？「」『』【】()（）―-]/g, "");
+return s
+.toLowerCase()
+.replace(/[\s　]/g, "")
+.replace(/[・:：!！?？「」『』()（）―-]/g, "");
 }
 
 // クエリとの一致度で並べ替えるためのスコア（小さいほど上位）
 function matchScore(queryNorm: string, title: string): number {
-  const t = normalizeTitle(title);
-  if (t === queryNorm) return 0;
-  if (t.startsWith(queryNorm)) return 1;
-  if (t.includes(queryNorm)) return 2;
-  return 3;
+const t = normalizeTitle(title);
+if (t === queryNorm) return 0;
+if (t.startsWith(queryNorm)) return 1;
+if (t.includes(queryNorm)) return 2;
+return 3;
 }
 
 export async function GET(request: NextRequest) {
-  const q = request.nextUrl.searchParams.get("q")?.trim();
+const q = request.nextUrl.searchParams.get("q")?.trim();
 
-  if (!q) {
-    return NextResponse.json({ error: "検索キーワードが必要です" }, { status: 400 });
-  }
+if (!q) {
+return NextResponse.json({ error: "検索キーワードが必要です"}, { status: 400});
+}
 
-  const queryNorm = normalizeTitle(q);
+const queryNorm = normalizeTitle(q);
 
-  // NDLとGoogle Booksを並行して検索し、結果を統合する。
-  // 以前はNDLが1件でもヒットするとGoogle Booksを探しに行かなかったため、
-  // 絵本そのものではなく関連書（図録・研究書）ばかりが返る問題があった。
-  const [ndlItems, google] = await Promise.all([
-    searchNdl(q),
-    searchGoogleBooks(q),
-  ]);
-  const googleResults = google.results;
-  const googleOk = google.ok;
+// NDLとGoogle Booksを並行して検索し、結果を統合する。
+// 以前はNDLが1件でもヒットするとGoogle Booksを探しに行かなかったため、
+// 絵本そのものではなく関連書（図録・研究書）ばかりが返る問題があった。
+const [ndlItems, google] = await Promise.all([
+searchNdl(q),
+searchGoogleBooks(q),
+]);
+const googleResults = google.results;
+const googleOk = google.ok;
 
-  let ndlResults: SearchResult[] = [];
-  if (ndlItems.length > 0) {
-    // v11の弱点: NDLの返却順のまま先頭6件だけを切り取ってから並べ替えていたため、
-    // 本命の絵本が7件目以降にいると切り捨てられていた。
-    // v13では先にクエリとの一致度で絞り込み・並べ替えてから上位8件を取る。
-    // タイトルにクエリを含まない関連書はここで落とす（Google側の結果は別に残る）。
-    const top = ndlItems
-      .filter((item) => normalizeTitle(item.title).includes(queryNorm))
-      .sort(
-        (a, b) =>
-          matchScore(queryNorm, a.title) - matchScore(queryNorm, b.title)
-      )
-      .slice(0, 8);
+let ndlResults: SearchResult[] = [];
+if (ndlItems.length > 0) {
+// クエリとの一致度で絞り込み・並べ替えてから上位を取る。
+// タイトルにクエリを含まない関連書はここで落とす（Google側の結果は別に残る）。
+// 同点の場合は ISBN があるもの、タイトルが短いもの（本命は短いことが多い）を優先。
+const candidates = ndlItems
+.filter((item) => normalizeTitle(item.title).includes(queryNorm))
+.sort((a, b) => {
+const scoreDiff =
+matchScore(queryNorm, a.title) - matchScore(queryNorm, b.title);
+if (scoreDiff!== 0) return scoreDiff;
+const isbnDiff = (b.isbn? 1: 0) - (a.isbn? 1: 0);
+if (isbnDiff!== 0) return isbnDiff;
+return a.title.length - b.title.length;
+});
 
-    const enriched = await Promise.all(
-      top.map(async (item): Promise<SearchResult> => {
-        if (item.isbn) {
-          // OpenBD（上限なし）を先に使い、Google が使えるときだけ ISBN で補完する。
-          // Google が上限エラーの時間帯でも、OpenBD 経由なら著者・表紙が付く。
-          const looked =
-            (await lookupOpenBD(item.isbn)) ??
-            (googleOk
-              ? await lookupGoogleBooksByIsbn(item.isbn)
-              : null);
-          if (looked) {
-            return {
-              isbn: item.isbn,
-              title: looked.title || item.title,
-              author: looked.author,
-              publisher: looked.publisher,
-              cover_image_url: looked.cover_image_url,
-            };
-          }
-        }
+// 同じタイトルの版違いで上位が埋まらないよう、正規化タイトルで重複除去
+// （ISBN がある方を優先。並び順は維持する）
+const byTitle = new Map<string, NdlItem>();
+for (const item of candidates) {
+const key = normalizeTitle(item.title);
+const existing = byTitle.get(key);
+if (!existing || (!existing.isbn && item.isbn)) {
+byTitle.set(key, item);
+}
+}
+const top = [...byTitle.values()].slice(0, 10);
 
-        // ISBNが取れなかった、またはISBNからの詳細取得に失敗した場合は
-        // タイトルでの補完検索を試みる（著者・表紙だけでも拾えることがある）。
-        // Google が使えない時間帯は呼ばず、NDLのタイトルだけでも返す。
-        const supplement = googleOk
-          ? await enrichByTitle(item.title)
-          : null;
-        return {
-          isbn: item.isbn,
-          title: item.title,
-          author: supplement?.author ?? null,
-          publisher: supplement?.publisher ?? null,
-          cover_image_url: supplement?.cover_image_url ?? null,
-        };
-      })
-    );
+// ISBN が取れたものは OpenBD（上限なし）で一括補完する。
+// Google が上限エラーの時間帯でも、OpenBD 経由なら著者・出版社・表紙が付く。
+const openBd = await lookupOpenBDBatch(
+top.map((item) => item.isbn).filter((isbn): isbn is string => Boolean(isbn))
+);
 
-    ndlResults = enriched;
-  }
+ndlResults = await Promise.all(
+top.map(async (item): Promise<SearchResult> => {
+if (item.isbn) {
+const looked =
+openBd.get(item.isbn)??
+(googleOk? await lookupGoogleBooksByIsbn(item.isbn): null);
+if (looked) {
+return {
+isbn: item.isbn,
+title: looked.title || item.title,
+author: looked.author?? item.author,
+publisher: looked.publisher?? item.publisher,
+cover_image_url: looked.cover_image_url,
+};
+}
+}
 
-  // 両方の結果を統合し、タイトルの重複を除去（表紙・ISBNがある方を優先）
-  const byTitle = new Map<string, SearchResult>();
-  for (const r of [...googleResults, ...ndlResults]) {
-    const key = normalizeTitle(r.title);
-    const existing = byTitle.get(key);
-    if (!existing) {
-      byTitle.set(key, r);
-      continue;
-    }
-    const existingRich = (existing.cover_image_url ? 1 : 0) + (existing.isbn ? 1 : 0);
-    const newRich = (r.cover_image_url ? 1 : 0) + (r.isbn ? 1 : 0);
-    if (newRich > existingRich) byTitle.set(key, r);
-  }
+// ISBNが取れなかった、またはISBNからの詳細取得に失敗した場合は
+// タイトルでの補完検索を試みる（著者・表紙だけでも拾えることがある）。
+// Google が使えない時間帯は呼ばず、NDLの情報だけでも返す。
+const supplement = googleOk? await enrichByTitle(item.title): null;
+return {
+isbn: item.isbn,
+title: item.title,
+author: supplement?.author?? item.author,
+publisher: supplement?.publisher?? item.publisher,
+cover_image_url: supplement?.cover_image_url?? null,
+};
+})
+);
+}
 
-  // クエリに一致するタイトルを上位に並べ替える（本命の本が埋もれないように）
-  const merged = [...byTitle.values()].sort((a, b) => {
-    const diff = matchScore(queryNorm, a.title) - matchScore(queryNorm, b.title);
-    if (diff !== 0) return diff;
-    const richDiff =
-      (b.cover_image_url ? 1 : 0) + (b.isbn ? 1 : 0) - ((a.cover_image_url ? 1 : 0) + (a.isbn ? 1 : 0));
-    return richDiff;
-  });
+// 両方の結果を統合し、タイトルの重複を除去（表紙・ISBNがある方を優先）
+const byTitle = new Map<string, SearchResult>();
+for (const r of [...googleResults,...ndlResults]) {
+const key = normalizeTitle(r.title);
+const existing = byTitle.get(key);
+if (!existing) {
+byTitle.set(key, r);
+continue;
+}
+const existingRich = (existing.cover_image_url? 1: 0) + (existing.isbn? 1: 0);
+const newRich = (r.cover_image_url? 1: 0) + (r.isbn? 1: 0);
+if (newRich > existingRich) byTitle.set(key, r);
+}
 
-  return NextResponse.json({ results: merged.slice(0, 10) });
+// クエリに一致するタイトルを上位に並べ替える（本命の本が埋もれないように）
+const merged = [...byTitle.values()].sort((a, b) => {
+const diff = matchScore(queryNorm, a.title) - matchScore(queryNorm, b.title);
+if (diff!== 0) return diff;
+const richDiff =
+(b.cover_image_url? 1: 0) + (b.isbn? 1: 0) - ((a.cover_image_url? 1: 0) + (a.isbn? 1: 0));
+return richDiff;
+});
+
+return NextResponse.json({ results: merged.slice(0, 10)});
 }

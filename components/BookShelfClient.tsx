@@ -42,6 +42,16 @@ import { BarChart3, Share2, Users } from "lucide-react";
 // 本の登録数がこの数に達したときだけ、控えめにシェアを促す
 const SHARE_MILESTONES = [1, 10, 30, 50, 100, 200, 300];
 
+// 本が0冊のときのオンボーディングで見せる「完成イメージ」の見本（CSSの背表紙）
+const SAMPLE_SPINES: { title: string; color: string; height: number; width: number }[] = [
+  { title: "はらぺこあおむし", color: "#7EC98C", height: 148, width: 48 },
+  { title: "ぐりとぐら", color: "#FFC94A", height: 132, width: 44 },
+  { title: "おおきなかぶ", color: "#FF8FA0", height: 142, width: 46 },
+  { title: "いないいないばあ", color: "#7FB8E0", height: 126, width: 44 },
+  { title: "ねないこ だれだ", color: "#B9A6E0", height: 150, width: 46 },
+  { title: "もこ もこもこ", color: "#F5A97F", height: 136, width: 44 },
+];
+
 type ScanStatus =
   | "idle"
   | "camera"
@@ -186,6 +196,10 @@ export default function BookShelfClient({
   const level = levelInfo.level;
   const levelProgress = levelInfo.progress * 100;
 
+  const isBrandNew = books.length === 0;
+  const hasNoReadingRecord =
+    totalBooks > 0 && readingLogs.length === 0 && totalReads === 0;
+
   const hasReadToday = useMemo(() => {
     const todayKey = new Date().toISOString().slice(0, 10);
     return readingLogs.some((l) => l.read_at.slice(0, 10) === todayKey);
@@ -239,6 +253,12 @@ export default function BookShelfClient({
 
   function openAddModal() {
     resetForm();
+    setShowAddModal(true);
+  }
+
+  function openAddModalWithMode(mode: "barcode" | "title") {
+    resetForm();
+    setAddMode(mode);
     setShowAddModal(true);
   }
 
@@ -639,6 +659,21 @@ export default function BookShelfClient({
         .bh-spine-fav { position: absolute; top: 4px; right: 2px; font-size: 11px; }
         .bh-empty { text-align: center; padding: 60px 20px; color: #7A88A3; }
         .bh-empty-title { font-family: 'Zen Maru Gothic', sans-serif; font-weight: 700; font-size: 16px; color: #33415C; margin-top: 10px; }
+        .bh-onboard { background: #FFFBF3; border-radius: 24px; padding: 28px 22px 24px; box-shadow: 0 4px 0 rgba(51,65,92,0.08); text-align: center; max-width: 640px; margin: 0 auto; }
+        .bh-onboard-title { font-family: 'Zen Maru Gothic', sans-serif; font-weight: 900; font-size: 21px; color: #33415C; }
+        .bh-onboard-sub { margin-top: 8px; font-size: 13px; color: #7A88A3; line-height: 1.7; }
+        .bh-sample-shelf { max-width: 420px; margin: 20px auto 0; }
+        .bh-sample-spines { display: flex; align-items: flex-end; justify-content: center; gap: 3px; padding: 0 6px; }
+        .bh-sample-spine { border-radius: 6px 6px 3px 3px; display: flex; align-items: flex-start; justify-content: center; padding: 10px 4px; box-shadow: inset -3px 0 0 rgba(0,0,0,0.08), 0 3px 4px rgba(0,0,0,0.12); opacity: 0.92; }
+        .bh-sample-caption { margin-top: 10px; font-size: 11px; color: #B0BBCC; font-weight: 700; }
+        .bh-onboard-steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; max-width: 480px; margin: 20px auto 0; }
+        .bh-onboard-step { background: #EAF4FB; border-radius: 14px; padding: 12px 6px 10px; font-size: 12px; font-weight: 700; color: #33415C; line-height: 1.5; }
+        .bh-onboard-step-num { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin: 0 auto 6px; border-radius: 50%; background: #7FB8E0; color: #fff; font-family: 'Zen Maru Gothic', sans-serif; font-weight: 900; font-size: 12px; }
+        .bh-onboard-cta { margin-top: 22px; background: #FF8FA0; color: #fff; border: none; border-radius: 999px; padding: 16px 30px; font-family: 'Zen Maru Gothic', sans-serif; font-weight: 900; font-size: 16px; display: inline-flex; align-items: center; gap: 8px; box-shadow: 0 6px 0 #E06B7D, 0 8px 16px rgba(255,143,160,0.4); cursor: pointer; max-width: 100%; }
+        .bh-onboard-cta:active { transform: translateY(4px); box-shadow: 0 2px 0 #E06B7D; }
+        .bh-onboard-sub-cta { margin-top: 14px; background: none; border: none; color: #5C93BD; font-family: inherit; font-weight: 700; font-size: 13px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+        .bh-onboard-note { margin-top: 10px; font-size: 11px; color: #B0BBCC; line-height: 1.6; }
+        .bh-first-record-guide { background: #E8F7EC; border-radius: 14px; padding: 12px 16px; font-size: 12px; color: #3F6B4C; text-align: center; line-height: 1.7; margin-bottom: 16px; }
         .bh-fab { position: fixed; bottom: 22px; right: 22px; background: #FF8FA0; color: #fff; border: none; border-radius: 999px; padding: 14px 22px; font-family: 'Zen Maru Gothic', sans-serif; font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 6px; box-shadow: 0 6px 0 #E06B7D, 0 8px 16px rgba(255,143,160,0.4); cursor: pointer; }
         .bh-fab:active { transform: translateY(4px); box-shadow: 0 2px 0 #E06B7D; }
         .bh-modal-backdrop { position: fixed; inset: 0; background: rgba(51,65,92,0.35); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
@@ -754,7 +789,7 @@ export default function BookShelfClient({
         </div>
       </div>
 
-      {books.length > 0 && !hasReadToday && (
+      {books.length > 0 && !hasReadToday && !hasNoReadingRecord && (
         <div className="bh-nudge">
           <div className="bh-nudge-inner">
             📖 きょうはまだ記録がありません。1冊読んで記録をつけてみませんか？
@@ -785,6 +820,8 @@ export default function BookShelfClient({
         </div>
       )}
 
+      {!isBrandNew && (
+      <>
       <div style={{ maxWidth: 900, margin: "20px auto 0", padding: "0 20px" }}>
         <div className="bh-tabbar" style={{ maxWidth: 380, marginBottom: 0 }}>
           <button type="button" className={`bh-tab ${shelfTab === "shelf" ? "active" : ""}`} onClick={() => setShelfTab("shelf")}>
@@ -809,18 +846,97 @@ export default function BookShelfClient({
           ))}
         </div>
       </div>
+      </>
+      )}
 
       <div className="bh-shelf-area">
-        {filtered.length === 0 ? (
+        {shelfTab === "shelf" && hasNoReadingRecord && (
+          <div className="bh-first-record-guide">
+            🌱 <strong>読んだら、記録してみよう</strong>
+            <br />
+            本の背表紙をタップして「この内容で記録する +1」を押すだけです。
+            あとからまとめてでも大丈夫です。
+          </div>
+        )}
+        {shelfTab === "shelf" && totalBooks === 0 ? (
+          <div className="bh-onboard">
+            <div className="bh-onboard-title">最初の1冊を登録しよう 📚</div>
+            <div className="bh-onboard-sub">
+              家にある絵本を1冊、バーコードで読み取るだけ。
+              <br />
+              あなたの家の本棚が、スマホの中にできあがります。
+            </div>
+
+            <div className="bh-sample-shelf" aria-hidden="true">
+              <div className="bh-sample-spines">
+                {SAMPLE_SPINES.map((spine) => (
+                  <div
+                    key={spine.title}
+                    className="bh-sample-spine"
+                    style={{ background: spine.color, height: spine.height, width: spine.width }}
+                  >
+                    <span className="bh-spine-text">{spine.title}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="bh-plank" />
+              <div className="bh-sample-caption">こんな本棚になります（見本）</div>
+            </div>
+
+            <div className="bh-onboard-steps">
+              <div className="bh-onboard-step">
+                <span className="bh-onboard-step-num">1</span>
+                バーコードを
+                <br />
+                ピッと読む
+              </div>
+              <div className="bh-onboard-step">
+                <span className="bh-onboard-step-num">2</span>
+                本棚に
+                <br />
+                並ぶ
+              </div>
+              <div className="bh-onboard-step">
+                <span className="bh-onboard-step-num">3</span>
+                読んだら
+                <br />
+                記録する
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="bh-onboard-cta"
+              onClick={() => openAddModalWithMode("barcode")}
+            >
+              <ScanLine size={20} /> バーコードで最初の1冊を登録
+            </button>
+            <div>
+              <button
+                type="button"
+                className="bh-onboard-sub-cta"
+                onClick={() => openAddModalWithMode("title")}
+              >
+                🔍 バーコードがない本は、タイトルで検索して登録
+              </button>
+            </div>
+            <div className="bh-onboard-note">
+              カメラが使えない場合も、タイトル検索や手入力で登録できます。
+              まずは1冊だけで大丈夫です。
+            </div>
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="bh-empty">
             <div style={{ fontSize: 44 }}>{shelfTab === "shelf" ? "🦉📚" : "💭📚"}</div>
             <div className="bh-empty-title">
-              {shelfTab === "shelf" ? "まだ本がありません" : "読みたい本はまだありません"}
+              {shelfTab === "want" && wantBooks.length === 0
+                ? "読みたい本はまだありません"
+                : "見つかりませんでした"}
             </div>
             <div>
-              {shelfTab === "shelf"
-                ? "さいしょの1さつを追加してみよう！"
-                : "「ほんをふやす」から、気になる本を読みたい本に登録できます"}
+              {shelfTab === "want" && wantBooks.length === 0
+                ? "「ほんをふやす」から、気になる本を読みたい本に登録できます"
+                : "検索の言葉やジャンルを変えてみてください"}
             </div>
           </div>
         ) : (
@@ -852,11 +968,13 @@ export default function BookShelfClient({
         )}
       </div>
 
-      <RecommendedBooks />
+      {!isBrandNew && <RecommendedBooks />}
 
-      <button className="bh-fab" onClick={openAddModal}>
-        <Plus size={18} /> ほんをふやす
-      </button>
+      {!(shelfTab === "shelf" && totalBooks === 0) && (
+        <button className="bh-fab" onClick={openAddModal}>
+          <Plus size={18} /> ほんをふやす
+        </button>
+      )}
 
       {showAddModal && (
         <div className="bh-modal-backdrop" onClick={closeAddModal}>

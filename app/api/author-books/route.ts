@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { googleBooksKeyParam } from "@/lib/bookLookup";
 
 export async function GET(request: NextRequest) {
   const author = request.nextUrl.searchParams.get("author")?.trim();
@@ -12,7 +13,7 @@ export async function GET(request: NextRequest) {
     const res = await fetch(
       `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
         `inauthor:"${author}"`
-      )}&maxResults=8&country=JP`,
+      )}&maxResults=8&country=JP${googleBooksKeyParam()}`,
       { cache: "no-store" }
     );
     if (!res.ok) return NextResponse.json({ results: [] });
