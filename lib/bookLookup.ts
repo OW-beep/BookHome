@@ -36,7 +36,7 @@ export async function lookupOpenBD(
   try {
     const res = await fetch(
       `https://api.openbd.jp/v1/get?isbn=${encodeURIComponent(isbn)}`,
-      { cache: "no-store" }
+      { next: { revalidate: 86400 }, signal: AbortSignal.timeout(5000) }
     );
     if (!res.ok) return null;
     const data = await res.json();
@@ -64,7 +64,7 @@ export async function lookupOpenBDBatch(
       `https://api.openbd.jp/v1/get?isbn=${encodeURIComponent(
         unique.join(",")
       )}`,
-      { cache: "no-store" }
+      { next: { revalidate: 86400 }, signal: AbortSignal.timeout(5000) }
     );
     if (!res.ok) return results;
     const data = await res.json();
@@ -95,7 +95,7 @@ export async function lookupGoogleBooksByIsbn(
       `https://www.googleapis.com/books/v1/volumes?q=isbn:${encodeURIComponent(
         isbn
       )}&country=JP${googleBooksKeyParam()}`,
-      { cache: "no-store" }
+      { next: { revalidate: 86400 }, signal: AbortSignal.timeout(5000) }
     );
     if (!res.ok) return null;
     const data = await res.json();

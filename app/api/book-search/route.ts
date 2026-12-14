@@ -143,23 +143,33 @@ items.push({ title, isbn, author, publisher});
 return items;
 }
 
-async function searchNdl(query: string): Promise<NdlItem[]> {
+async function fetchNdlOnce(query: string, cnt: number): Promise<NdlItem[] | null> {
 try {
-// cnt=20 だと「はらぺこあおむし」「ぐりとぐら」のような定番絵本でも
-// 展覧会図録・研究書ばかりが上位を占め、本命が20件の外に出てしまう。
-// 100件取得して、一致度ランキングで本命を拾い上げる。
 const res = await fetch(
 `https://ndlsearch.ndl.go.jp/api/opensearch?title=${encodeURIComponent(
 query
-)}&cnt=100`,
-{ cache: "no-store"}
+)}&cnt=${cnt}`,
+// 検索結果はキャッシュして NDL への連打（429 の原因）を避ける。
+// タイムアウトを付け、遅い応答で全体を止めない。
+{ next: { revalidate: 3600 }, signal: AbortSignal.timeout(8000) }
 );
-if (!res.ok) return [];
+if (!res.ok) return null;
 const xml = await res.text();
 return parseNdlOpenSearch(xml);
 } catch {
-return [];
+return null;
 }
+}
+
+async function searchNdl(query: string): Promise<NdlItem[]> {
+// cnt=20 だと「ぐりとぐら」の本命（27件目付近）が外に出てしまう。
+// 一方 cnt=100 は重く、NDL のレート制限（429）を招いて 0 件になることがあった。
+// 50 件を基本にし、失敗したら少し待って 1 回だけ再試行する。
+const first = await fetchNdlOnce(query, 50);
+if (first && first.length > 0) return first;
+await new Promise((resolve) => setTimeout(resolve, 1000));
+const second = await fetchNdlOnce(query, 50);
+return second ?? first ?? [];
 }
 
 // ok=false は Google Books が上限エラー等で使えない合図。
@@ -172,7 +182,7 @@ const res = await fetch(
 `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
 query
 )}&maxResults=8&country=JP${googleBooksKeyParam()}`,
-{ cache: "no-store"}
+{ next: { revalidate: 3600 }, signal: AbortSignal.timeout(6000) }
 );
 if (!res.ok) return { results: [], ok: false};
 const data = await res.json();
@@ -217,7 +227,7 @@ const res = await fetch(
 `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
 `intitle:"${title}"`
 )}&maxResults=1&country=JP${googleBooksKeyParam()}`,
-{ cache: "no-store"}
+{ next: { revalidate: 86400 }, signal: AbortSignal.timeout(4000) }
 );
 if (!res.ok) return null;
 const data = await res.json();
@@ -250,6 +260,54 @@ if (t.includes(queryNorm)) return 2;
 return 3;
 }
 
+
+// NDL がレート制限（429）で、Google Books も上限のときの受け皿。
+// CiNii Books の OpenSearch はキー不要で、ISBN も返してくれる。
+async function searchCiNii(query: string): Promise<SearchResult[]> {
+try {
+const res = await fetch(
+`https://ci.nii.ac.jp/books/opensearch/search?title=${encodeURIComponent(
+query
+)}&format=json&count=20`,
+{ next: { revalidate: 3600 }, signal: AbortSignal.timeout(6000) }
+);
+if (!res.ok) return [];
+const data = await res.json();
+const items = data?.["@graph"]?.[0]?.items;
+if (!Array.isArray(items)) return [];
+return items
+.filter((item: any) => item?.title)
+.map((item: any): SearchResult => {
+const parts = Array.isArray(item["dcterms:hasPart"])
+? item["dcterms:hasPart"]
+: [];
+let isbn: string | null = null;
+for (const part of parts) {
+const id = typeof part?.["@id"] === "string" ? part["@id"] : "";
+isbn = extractIsbn(id.replace(/^urn:isbn:/i, ""));
+if (isbn) break;
+}
+const publisher = Array.isArray(item["dc:publisher"])
+? item["dc:publisher"][0] ?? null
+: item["dc:publisher"] ?? null;
+return {
+isbn,
+title: item.title,
+author: item["dc:creator"] ?? null,
+publisher,
+cover_image_url: null,
+};
+})
+.sort(
+(a, b) =>
+matchScore(normalizeTitle(query), a.title) -
+matchScore(normalizeTitle(query), b.title)
+);
+} catch {
+return [];
+}
+}
+
 export async function GET(request: NextRequest) {
 const q = request.nextUrl.searchParams.get("q")?.trim();
 
@@ -274,8 +332,11 @@ if (ndlItems.length > 0) {
 // クエリとの一致度で絞り込み・並べ替えてから上位を取る。
 // タイトルにクエリを含まない関連書はここで落とす（Google側の結果は別に残る）。
 // 同点の場合は ISBN があるもの、タイトルが短いもの（本命は短いことが多い）を優先。
-const candidates = ndlItems
-.filter((item) => normalizeTitle(item.title).includes(queryNorm))
+const filtered = ndlItems.filter((item) =>
+normalizeTitle(item.title).includes(queryNorm)
+);
+// 絞り込みで空になったら、関連書でも返す（0 件を避けるフォールバック）
+const candidates = (filtered.length > 0 ? filtered : ndlItems)
 .sort((a, b) => {
 const scoreDiff =
 matchScore(queryNorm, a.title) - matchScore(queryNorm, b.title);
@@ -357,6 +418,34 @@ const richDiff =
 (b.cover_image_url? 1: 0) + (b.isbn? 1: 0) - ((a.cover_image_url? 1: 0) + (a.isbn? 1: 0));
 return richDiff;
 });
+
+// 両方の外部APIが失敗して空になった場合は、Google にタイトル限定で
+// もう一度だけ聞く（0 件のまま返さないための最後のフォールバック）
+if (merged.length === 0) {
+const cinii = await searchCiNii(q);
+if (cinii.length > 0) {
+// ISBN があるものは OpenBD で表紙・著者を補完する
+const openBd = await lookupOpenBDBatch(
+cinii.map((r) => r.isbn).filter((isbn): isbn is string => Boolean(isbn))
+);
+const enriched = cinii.map((r) => {
+const looked = r.isbn ? openBd.get(r.isbn) : undefined;
+return looked
+? {
+...r,
+author: looked.author ?? r.author,
+publisher: looked.publisher ?? r.publisher,
+cover_image_url: looked.cover_image_url,
+}
+: r;
+});
+return NextResponse.json({ results: enriched.slice(0, 10) });
+}
+const retry = await searchGoogleBooks(`intitle:${q}`);
+if (retry.results.length > 0) {
+return NextResponse.json({ results: retry.results.slice(0, 10) });
+}
+}
 
 return NextResponse.json({ results: merged.slice(0, 10)});
 }
