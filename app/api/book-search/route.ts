@@ -3,6 +3,7 @@ import {
 googleBooksKeyParam,
 lookupGoogleBooksByIsbn,
 lookupOpenBDBatch,
+lookupOpenLibraryCover,
 } from "@/lib/bookLookup";
 
 type SearchResult = {
@@ -261,6 +262,70 @@ return 3;
 }
 
 
+// 重複除去：同じ ISBN は 1 件にまとめる。ISBN がないものは
+// タイトル＋著者でまとめる。NDL の副題付きタイトルが補完で本命タイトルに
+// 置き換わると、同じ ISBN が複数並ぶことがあった（v26 本番で確認）。
+// 情報が多い方（表紙・著者・出版社）を残し、並び順は最初の出現位置を保つ。
+function richness(r: SearchResult): number {
+return (
+(r.cover_image_url ? 1 : 0) +
+(r.author ? 1 : 0) +
+(r.publisher ? 1 : 0) +
+(r.isbn ? 1 : 0)
+);
+}
+
+function dedupeResults(results: SearchResult[]): SearchResult[] {
+const byKey = new Map<string, SearchResult>();
+for (const r of results) {
+const key = r.isbn
+? `isbn:${r.isbn.replace(/-/g, "")}`
+: `title:${normalizeTitle(r.title)}|${normalizeTitle(r.author ?? "")}`;
+const existing = byKey.get(key);
+if (!existing) {
+byKey.set(key, r);
+continue;
+}
+if (richness(r) > richness(existing)) {
+// 位置は最初の出現のまま、中身だけ情報の多い方に差し替える
+byKey.set(key, {
+...r,
+author: r.author ?? existing.author,
+publisher: r.publisher ?? existing.publisher,
+cover_image_url: r.cover_image_url ?? existing.cover_image_url,
+});
+} else {
+byKey.set(key, {
+...existing,
+author: existing.author ?? r.author,
+publisher: existing.publisher ?? r.publisher,
+cover_image_url: existing.cover_image_url ?? r.cover_image_url,
+});
+}
+}
+const deduped = [...byKey.values()];
+// ISBN がある同じタイトルの本がある場合、ISBN なしの同名項目は
+// 著者表記ゆれ（漢字／かな）で残った重複や映像資料のことが多いので落とす
+const titlesWithIsbn = new Set(
+deduped.filter((r) => r.isbn).map((r) => normalizeTitle(r.title))
+);
+return deduped.filter(
+(r) => r.isbn || !titlesWithIsbn.has(normalizeTitle(r.title))
+);
+}
+
+// 表紙が未設定で ISBN がある結果に、Open Library の書影を補う。
+// 表紙は付加情報なので、取得に失敗しても結果自体はそのまま返す。
+async function fillCovers(results: SearchResult[]): Promise<SearchResult[]> {
+return Promise.all(
+results.map(async (r) => {
+if (r.cover_image_url || !r.isbn) return r;
+const cover = await lookupOpenLibraryCover(r.isbn);
+return cover ? { ...r, cover_image_url: cover } : r;
+})
+);
+}
+
 // NDL がレート制限（429）で、Google Books も上限のときの受け皿。
 // CiNii Books の OpenSearch はキー不要で、ISBN も返してくれる。
 async function searchCiNii(query: string): Promise<SearchResult[]> {
@@ -350,7 +415,11 @@ return a.title.length - b.title.length;
 // （ISBN がある方を優先。並び順は維持する）
 const byTitle = new Map<string, NdlItem>();
 for (const item of candidates) {
-const key = normalizeTitle(item.title);
+// 同じ ISBN の副題違いで上位枠を埋めない。ISBN がなければ
+// 同じタイトルの版違いをまとめる（従来どおり）
+const key = item.isbn
+? `isbn:${item.isbn}`
+: `title:${normalizeTitle(item.title)}`;
 const existing = byTitle.get(key);
 if (!existing || (!existing.isbn && item.isbn)) {
 byTitle.set(key, item);
@@ -371,12 +440,19 @@ const looked =
 openBd.get(item.isbn)??
 (googleOk? await lookupGoogleBooksByIsbn(item.isbn): null);
 if (looked) {
+// OpenBD の表紙は古い絵本で空のことが多い。Google が使える
+// 時間帯なら表紙だけでも拾いに行く（最終的には Open Library で補う）
+let cover = looked.cover_image_url;
+if (!cover && googleOk) {
+const g = await lookupGoogleBooksByIsbn(item.isbn);
+cover = g?.cover_image_url ?? null;
+}
 return {
 isbn: item.isbn,
 title: looked.title || item.title,
 author: looked.author?? item.author,
 publisher: looked.publisher?? item.publisher,
-cover_image_url: looked.cover_image_url,
+cover_image_url: cover,
 };
 }
 }
@@ -396,28 +472,23 @@ cover_image_url: supplement?.cover_image_url?? null,
 );
 }
 
-// 両方の結果を統合し、タイトルの重複を除去（表紙・ISBNがある方を優先）
-const byTitle = new Map<string, SearchResult>();
-for (const r of [...googleResults,...ndlResults]) {
-const key = normalizeTitle(r.title);
-const existing = byTitle.get(key);
-if (!existing) {
-byTitle.set(key, r);
-continue;
-}
-const existingRich = (existing.cover_image_url? 1: 0) + (existing.isbn? 1: 0);
-const newRich = (r.cover_image_url? 1: 0) + (r.isbn? 1: 0);
-if (newRich > existingRich) byTitle.set(key, r);
-}
+// 両方の結果を統合し、重複を除去する（同じ ISBN は 1 件、
+// ISBN なしはタイトル＋著者。補完後のタイトル置換で生じた重複もここで消える）
+const deduped = dedupeResults([...ndlResults, ...googleResults]);
 
 // クエリに一致するタイトルを上位に並べ替える（本命の本が埋もれないように）
-const merged = [...byTitle.values()].sort((a, b) => {
+const compareResults = (a: SearchResult, b: SearchResult) => {
 const diff = matchScore(queryNorm, a.title) - matchScore(queryNorm, b.title);
 if (diff!== 0) return diff;
-const richDiff =
-(b.cover_image_url? 1: 0) + (b.isbn? 1: 0) - ((a.cover_image_url? 1: 0) + (a.isbn? 1: 0));
-return richDiff;
-});
+// 同じ一致度なら、ISBN があるもの、表紙があるものを先に
+const isbnDiff = (b.isbn? 1: 0) - (a.isbn? 1: 0);
+if (isbnDiff!== 0) return isbnDiff;
+const coverDiff =
+(b.cover_image_url? 1: 0) - (a.cover_image_url? 1: 0);
+if (coverDiff!== 0) return coverDiff;
+return a.title.length - b.title.length;
+};
+const merged = deduped.sort(compareResults);
 
 // 両方の外部APIが失敗して空になった場合は、Google にタイトル限定で
 // もう一度だけ聞く（0 件のまま返さないための最後のフォールバック）
@@ -439,13 +510,20 @@ cover_image_url: looked.cover_image_url,
 }
 : r;
 });
-return NextResponse.json({ results: enriched.slice(0, 10) });
+return NextResponse.json({
+results: await fillCovers(dedupeResults(enriched).slice(0, 10)),
+});
 }
 const retry = await searchGoogleBooks(`intitle:${q}`);
 if (retry.results.length > 0) {
-return NextResponse.json({ results: retry.results.slice(0, 10) });
+return NextResponse.json({
+results: await fillCovers(dedupeResults(retry.results).slice(0, 10)),
+});
 }
 }
 
-return NextResponse.json({ results: merged.slice(0, 10)});
+return NextResponse.json({
+// 表紙を補ってから並べ直す（表紙がある本命を先頭に寄せる）
+results: (await fillCovers(merged)).sort(compareResults).slice(0, 10),
+});
 }

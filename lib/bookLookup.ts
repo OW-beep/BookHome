@@ -114,3 +114,30 @@ export async function lookupGoogleBooksByIsbn(
     return null;
   }
 }
+
+// OpenBD の summary.cover は古い絵本で空のことが多く、Google Books は
+// キーなしだと上限（429）になりやすい。最後の受け皿として Open Library の
+// 書影（キー不要）を使う。存在しない ISBN は default=false で 404 になるので、
+// HEAD で存在確認できたときだけ URL を返す（壊れた画像を付けない）。
+export function openLibraryCoverUrl(isbn: string): string {
+  const digits = isbn.replace(/-/g, "");
+  return `https://covers.openlibrary.org/b/isbn/${digits}-M.jpg?default=false`;
+}
+
+export async function lookupOpenLibraryCover(
+  isbn: string
+): Promise<string | null> {
+  const url = openLibraryCoverUrl(isbn);
+  try {
+    const res = await fetch(url, {
+      method: "HEAD",
+      next: { revalidate: 86400 },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return null;
+    const type = res.headers.get("content-type") ?? "";
+    return type.startsWith("image/") ? url : null;
+  } catch {
+    return null;
+  }
+}

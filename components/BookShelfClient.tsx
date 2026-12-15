@@ -52,6 +52,32 @@ const SAMPLE_SPINES: { title: string; color: string; height: number; width: numb
   { title: "もこ もこもこ", color: "#F5A97F", height: 136, width: 44 },
 ];
 
+// v28: 本0冊のオンボーディングで、タップだけで登録できる定番絵本10冊。
+// 実データで実際に登録されていた本から選定。ISBN・著者・出版社は
+// 国会図書館／CiNii／OpenBDで確認済み（2026-12-15）。
+// cover は Open Library の書影が存在確認できたものだけ付け、
+// ないものは背表紙風の色＋絵文字で表示する。
+const CLASSIC_BOOKS: {
+  title: string;
+  author: string;
+  publisher: string;
+  isbn: string;
+  color: string;
+  emoji: string;
+  cover: string | null;
+}[] = [
+  { title: "いないいないばあ", author: "松谷みよ子・瀬川康男", publisher: "童心社", isbn: "9784494001019", color: "#7FB8E0", emoji: "🐻", cover: "https://covers.openlibrary.org/b/isbn/9784494001019-M.jpg?default=false" },
+  { title: "じゃあじゃあびりびり", author: "松井紀子", publisher: "偕成社", isbn: "9784031025102", color: "#FFC94A", emoji: "🚗", cover: null },
+  { title: "もこ もこもこ", author: "谷川俊太郎・元永定正", publisher: "文研出版", isbn: "9784580813953", color: "#F5A97F", emoji: "🌈", cover: null },
+  { title: "がたん ごとん がたん ごとん", author: "安西水丸", publisher: "福音館書店", isbn: "9784834002720", color: "#7ED6C4", emoji: "🚂", cover: "https://covers.openlibrary.org/b/isbn/9784834002720-M.jpg?default=false" },
+  { title: "ねないこ だれだ", author: "せなけいこ", publisher: "福音館書店", isbn: "9784834002188", color: "#B9A6E0", emoji: "🦉", cover: "https://covers.openlibrary.org/b/isbn/9784834002188-M.jpg?default=false" },
+  { title: "はらぺこあおむし", author: "エリック・カール／もりひさし訳", publisher: "偕成社", isbn: "9784033280110", color: "#7EC98C", emoji: "🐛", cover: null },
+  { title: "ぐりとぐら", author: "中川李枝子・大村百合子", publisher: "福音館書店", isbn: "9784834000825", color: "#FFC94A", emoji: "🐭", cover: "https://covers.openlibrary.org/b/isbn/9784834000825-M.jpg?default=false" },
+  { title: "おおきなかぶ", author: "内田莉莎子訳・佐藤忠良", publisher: "福音館書店", isbn: "9784834000627", color: "#FF8FA0", emoji: "🌱", cover: "https://covers.openlibrary.org/b/isbn/9784834000627-M.jpg?default=false" },
+  { title: "はじめてのおつかい", author: "筒井頼子・林明子", publisher: "福音館書店", isbn: "9784834005257", color: "#F27F7F", emoji: "🥛", cover: null },
+  { title: "あさえとちいさいいもうと", author: "筒井頼子・林明子", publisher: "福音館書店", isbn: "9784834008746", color: "#7FB8E0", emoji: "🌸", cover: "https://covers.openlibrary.org/b/isbn/9784834008746-M.jpg?default=false" },
+];
+
 // v24: 保護者の悩み調査を反映した機能群（今夜の○冊／再読の肯定／重複警告／手放し候補／今日選ぶ人）
 // ローカル日付キー（YYYY-MM-DD）。寝る前のキューや「今日選ぶ人」は家庭の生活日で判定する
 function localDateKey(d = new Date()): string {
@@ -135,6 +161,65 @@ export default function BookShelfClient({
   const [isPending, startTransition] = useTransition();
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [milestoneToast, setMilestoneToast] = useState<number | null>(null);
+
+  // v28: 定番絵本タップ登録中は二重登録を防ぐ
+  const [addingClassicIsbn, setAddingClassicIsbn] = useState<string | null>(null);
+
+  function addClassicBook(book: (typeof CLASSIC_BOOKS)[number]) {
+    if (addingClassicIsbn) return;
+    setAddingClassicIsbn(book.isbn);
+    const tempId = `temp-classic-${book.isbn}`;
+    // 楽観的に本棚へ入れて、そのまま通常の本棚表示に移る
+    setBooks((prev) => [
+      {
+        id: tempId,
+        user_id: "",
+        title: book.title,
+        author: book.author,
+        genre: "えほん",
+        cover_color: book.color,
+        cover_emoji: book.emoji,
+        rating: 0,
+        favorite: false,
+        read_count: 0,
+        publisher: book.publisher,
+        list_price: null,
+        purchase_price: null,
+        isbn: book.isbn,
+        cover_image_url: book.cover,
+        status: "owned" as const,
+        borrowed: false,
+        due_date: null,
+        created_at: new Date().toISOString(),
+        book_comments: [],
+      },
+      ...prev,
+    ]);
+    setShelfTab("shelf");
+    trackEvent("book_added", { first_book: true, via_scan: false });
+    runAction(
+      async () => {
+        await addBook({
+          title: book.title,
+          author: book.author,
+          genre: "えほん",
+          cover_color: book.color,
+          cover_emoji: book.emoji,
+          publisher: book.publisher,
+          isbn: book.isbn,
+          cover_image_url: book.cover,
+          status: "owned",
+          borrowed: false,
+          due_date: null,
+        });
+        setAddingClassicIsbn(null);
+      },
+      () => {
+        setBooks((prev) => prev.filter((b) => b.id !== tempId));
+        setAddingClassicIsbn(null);
+      }
+    );
+  }
 
   function runAction(fn: () => Promise<void>, onError?: () => void) {
     startTransition(async () => {
@@ -250,6 +335,9 @@ export default function BookShelfClient({
   const [quickDueDate, setQuickDueDate] = useState("");
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // 表紙未設定の登録済みの本は、詳細表示時に ISBN から書影を補う（v27）。
+  // 取得できなかった本の id を覚えて、絵文字表示に戻す
+  const [coverFailedId, setCoverFailedId] = useState<string | null>(null);
   const [shelfTab, setShelfTab] = useState<"shelf" | "want">("shelf");
   const [genreFilter, setGenreFilter] = useState("すべて");
   const [query, setQuery] = useState("");
@@ -857,6 +945,18 @@ export default function BookShelfClient({
         .bh-onboard-cta:active { transform: translateY(4px); box-shadow: 0 2px 0 #E06B7D; }
         .bh-onboard-sub-cta { margin-top: 14px; background: none; border: none; color: #5C93BD; font-family: inherit; font-weight: 700; font-size: 13px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
         .bh-onboard-note { margin-top: 10px; font-size: 11px; color: #B0BBCC; line-height: 1.6; }
+        .bh-classic { margin-top: 24px; text-align: left; }
+        .bh-classic-title { font-family: 'Zen Maru Gothic', sans-serif; font-weight: 900; font-size: 15px; color: #33415C; text-align: center; }
+        .bh-classic-sub { margin-top: 6px; font-size: 12px; color: #7A88A3; line-height: 1.6; text-align: center; }
+        .bh-classic-grid { margin-top: 14px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+        .bh-classic-card { display: flex; align-items: center; gap: 10px; background: #fff; border: 2px solid #EEF2F8; border-radius: 16px; padding: 10px; cursor: pointer; text-align: left; font-family: inherit; width: 100%; }
+        .bh-classic-card:active { transform: scale(0.98); }
+        .bh-classic-card:disabled { opacity: 0.55; cursor: default; }
+        .bh-classic-cover { flex: 0 0 auto; width: 44px; height: 56px; border-radius: 6px; object-fit: cover; background: #EEF2F8; }
+        .bh-classic-spine { flex: 0 0 auto; width: 44px; height: 56px; border-radius: 6px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 18px; }
+        .bh-classic-book-title { font-size: 13px; font-weight: 800; color: #33415C; line-height: 1.4; }
+        .bh-classic-book-author { margin-top: 2px; font-size: 11px; color: #7A88A3; line-height: 1.4; }
+        @media (max-width: 420px) { .bh-classic-grid { grid-template-columns: 1fr; } }
         .bh-first-record-guide { background: #E8F7EC; border-radius: 14px; padding: 12px 16px; font-size: 12px; color: #3F6B4C; text-align: center; line-height: 1.7; margin-bottom: 16px; }
         .bh-tonight { max-width: 900px; margin: 16px auto 0; padding: 0 20px; }
         .bh-tonight-inner { background: #2E3A5C; color: #F3F0FF; border-radius: 18px; padding: 16px 18px; box-shadow: 0 4px 0 rgba(51,65,92,0.18); }
@@ -1186,7 +1286,7 @@ export default function BookShelfClient({
           <div className="bh-onboard">
             <div className="bh-onboard-title">最初の1冊を登録しよう 📚</div>
             <div className="bh-onboard-sub">
-              家にある絵本を1冊、バーコードで読み取るだけ。
+              おうちにある本があったら、タップで登録できます。
               <br />
               あなたの家の本棚が、スマホの中にできあがります。
             </div>
@@ -1225,6 +1325,49 @@ export default function BookShelfClient({
                 読んだら
                 <br />
                 記録する
+              </div>
+            </div>
+
+            <div className="bh-classic">
+              <div className="bh-classic-title">定番絵本から選ぶ</div>
+              <div className="bh-classic-sub">
+                おうちにある本があったら、タップで登録できます。
+                まずは1冊だけで大丈夫です。
+              </div>
+              <div className="bh-classic-grid">
+                {CLASSIC_BOOKS.map((book) => (
+                  <button
+                    key={book.isbn}
+                    type="button"
+                    className="bh-classic-card"
+                    disabled={addingClassicIsbn !== null}
+                    onClick={() => addClassicBook(book)}
+                  >
+                    {book.cover ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        className="bh-classic-cover"
+                        src={book.cover}
+                        alt=""
+                        loading="lazy"
+                      />
+                    ) : (
+                      <span
+                        className="bh-classic-spine"
+                        style={{ background: book.color }}
+                        aria-hidden="true"
+                      >
+                        {book.emoji}
+                      </span>
+                    )}
+                    <span>
+                      <span className="bh-classic-book-title">{book.title}</span>
+                      <span className="bh-classic-book-author" style={{ display: "block" }}>
+                        {book.author}
+                      </span>
+                    </span>
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -1640,24 +1783,34 @@ export default function BookShelfClient({
           <div className="bh-modal" onClick={(e) => e.stopPropagation()}>
             <button className="bh-modal-close" onClick={() => setSelectedId(null)}><X size={16} /></button>
 
-            <div
-              className="bh-detail-cover"
-              style={{
-                background: selectedBook.cover_image_url ? "#fff" : selectedBook.cover_color,
-                overflow: "hidden",
-                padding: 0,
-              }}
-            >
-              {selectedBook.cover_image_url ? (
-                <img
-                  src={selectedBook.cover_image_url}
-                  alt={selectedBook.title}
-                  style={{ width: "100%", height: "100%", objectFit: "cover" }}
-                />
-              ) : (
-                selectedBook.cover_emoji
-              )}
-            </div>
+            {(() => {
+              const detailCover =
+                selectedBook.cover_image_url ??
+                (selectedBook.isbn && coverFailedId !== selectedBook.id
+                  ? `https://covers.openlibrary.org/b/isbn/${selectedBook.isbn.replace(/-/g, "")}-M.jpg?default=false`
+                  : null);
+              return (
+                <div
+                  className="bh-detail-cover"
+                  style={{
+                    background: detailCover ? "#fff" : selectedBook.cover_color,
+                    overflow: "hidden",
+                    padding: 0,
+                  }}
+                >
+                  {detailCover ? (
+                    <img
+                      src={detailCover}
+                      alt={selectedBook.title}
+                      style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                      onError={() => setCoverFailedId(selectedBook.id)}
+                    />
+                  ) : (
+                    selectedBook.cover_emoji
+                  )}
+                </div>
+              );
+            })()}
             <div className="bh-detail-title">{selectedBook.title}</div>
             <div className="bh-detail-author">{selectedBook.author}</div>
             <div className="bh-genre-tag">{selectedBook.genre}</div>
