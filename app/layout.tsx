@@ -5,7 +5,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
-  title: "ブックホーム（BookHome）｜家族の本棚を育てる読書記録アプリ",
+  title: "ブックホーム（BookHome）｜家族の本棚・読み聞かせ記録アプリ",
   description:
     "ブックホーム（BookHome）は、家族の本棚と読み聞かせ記録を残せる無料アプリ。バーコードで本を登録し、家族みんなの読書記録・思い出を1か所にまとめられます。",
   keywords: [
@@ -17,7 +17,7 @@ export const metadata: Metadata = {
     "子供 読書 アプリ",
   ],
   openGraph: {
-    title: "ブックホーム（BookHome）｜家族の本棚を育てる読書記録アプリ",
+    title: "ブックホーム（BookHome）｜家族の本棚・読み聞かせ記録アプリ",
     description:
       "ブックホーム（BookHome）は、家族の本棚と読み聞かせ記録を残せる無料アプリ。バーコードで本を登録し、家族みんなの読書記録・思い出を1か所にまとめられます。",
     type: "website",
@@ -26,7 +26,7 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "ブックホーム（BookHome）｜家族の本棚を育てる読書記録アプリ",
+    title: "ブックホーム（BookHome）｜家族の本棚・読み聞かせ記録アプリ",
     description:
       "ブックホーム（BookHome）は、家族の本棚と読み聞かせ記録を残せる無料アプリ。バーコードで本を登録し、家族みんなの読書記録・思い出を1か所にまとめられます。",
   },
