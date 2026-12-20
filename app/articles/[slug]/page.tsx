@@ -46,7 +46,8 @@ export async function generateMetadata({ params }: { params: { slug: string } })
       description: post.excerpt,
       alternates: { canonical: url },
       ...(post.noindex ? { robots: { index: false, follow: true } } : {}),
-      openGraph: { type: "article", title: post.title, description: post.excerpt, url, publishedTime: post.date },
+      openGraph: { type: "article", title: post.title, description: post.excerpt, url, publishedTime: post.date, siteName: SITE_NAME, locale: "ja_JP" },
+      twitter: { card: "summary", title: post.title, description: post.excerpt },
     };
   } catch {
     return { title: "記事が見つかりません" };
@@ -151,6 +152,17 @@ export default async function ArticlePage({ params }: { params: { slug: string }
             {related.map((r) => <PostCard key={r.slug} post={r} />)}
           </section>
         )}
+
+        <div style={{ marginTop: 36, textAlign: "center" }}>
+          <a
+            href={`https://twitter.com/intent/tweet?text=${encodeURIComponent(post.title)}&url=${encodeURIComponent(`${SITE_URL}/articles/${post.slug}`)}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ display: "inline-block", background: "#33415C", color: "#fff", textDecoration: "none", fontFamily: "'Zen Maru Gothic', sans-serif", fontWeight: 700, fontSize: 13, padding: "10px 22px", borderRadius: 999 }}
+          >
+            𝕏 この記事をシェアする
+          </a>
+        </div>
 
         <Link className="ap-back" href="/articles">← 読みもの一覧に戻る</Link>
       </div>
